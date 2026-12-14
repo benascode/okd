@@ -1,0 +1,10 @@
+---
+collections:
+  - name: ansible.posix
+    version: 2.2.2
+  - name: kubernetes.core
+    version: 7.0.0
+  - name: community.crypto
+    version: 3.6.1
+  - name: community.docker
+    version: 5.4.2

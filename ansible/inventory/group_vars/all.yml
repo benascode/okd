@@ -1,0 +1,135 @@
+---
+# Cluster identity: <cluster_name>.<base_domain>, e.g. okd.example.com.
+# Set CLUSTER_NAME and BASE_DOMAIN in the deploy environment.
+cluster_name: "{{ lookup('ansible.builtin.env', 'CLUSTER_NAME') | default('okd', true) }}"
+base_domain: "{{ lookup('ansible.builtin.env', 'BASE_DOMAIN') }}"
+cluster_domain: "{{ cluster_name }}.{{ base_domain }}"
+
+# OKD release (https://github.com/okd-project/okd/releases): version and
+# the SHA-256 of both archives from its sha256sum.txt. The SCOS boot
+# images come from the installer's stream metadata, checksums included.
+okd_version: 5.0.0-okd-scos.10
+okd_release_url: https://github.com/okd-project/okd/releases/download/{{ okd_version }}
+okd_installer_sha256: 11d69e3bbc57f7da6cac35f1c03407659bb5ebff63a93b5dff6f0dc2d8d82199
+okd_client_sha256: 09dd15d582e3ed5567c0a340e4cc61eaa7b6fece8c6af7ddbf54fe3d2a652bed
+
+# Networks inside the cluster (must not overlap okd_network/uplink_network).
+pod_network: 10.128.0.0/14
+pod_host_prefix: 23
+service_network: 172.30.0.0/16
+# VXLAN inside WireGuard on the Proxmox side (tofu: VNet okdnet).
+node_mtu: 1370
+
+okd_install_dir: /opt/okd-install
+# The installer's kubeconfig talks to api.<cluster_domain> and trusts
+# only OKD's own CA: with a Let's Encrypt certificate on api it fails.
+# The automation and root logins on the helper (break-glass) use a copy
+# against api-int, which keeps OKD's own certificate.
+okd_installer_kubeconfig: "{{ okd_install_dir }}/auth/kubeconfig"
+okd_kubeconfig: "{{ okd_install_dir }}/auth/kubeconfig-int"
+web_root: /srv/okd
+web_port: 8080
+
+# Helm (https://github.com/helm/helm/releases) for Longhorn.
+helm_version: 4.3.3
+helm_sha256: 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+
+# Longhorn (https://github.com/longhorn/longhorn/releases), chart version.
+longhorn_version: 1.13.0
+# Let's Encrypt for *.apps (console, login, apps) through DNS-01 at
+# Cloudflare: on when CLOUDFLARE_API_TOKEN is set (deploy environment).
+cert_manager_version: v1.21.3
+acme_cloudflare_token: "{{ lookup('ansible.builtin.env', 'CLOUDFLARE_API_TOKEN') }}"
+acme_enabled: "{{ acme_cloudflare_token | length > 0 }}"
+acme_server: https://acme-v02.api.letsencrypt.org/directory
+# Public roots of Let's Encrypt (Debian ca-certificates): with ACME, the
+# OAuth server of OKD trusts these and the internal CA for Authentik.
+acme_roots:
+  - /usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt
+  - /usr/share/ca-certificates/mozilla/ISRG_Root_X2.crt
+# Public resolvers for the DNS-01 self-check: the helper answers the
+# cluster names itself and knows no _acme-challenge records.
+acme_dns_resolvers: ["1.1.1.1:53", "9.9.9.9:53"]
+acme_certificates:
+  - { name: apps-wildcard, namespace: openshift-ingress }
+  - { name: api, namespace: openshift-config }
+longhorn_oauth_proxy_image: quay.io/openshift/origin-oauth-proxy:5.0
+# Names in the Longhorn gRPC certificate (Longhorn mTLS documentation).
+longhorn_grpc_services: [longhorn-backend, longhorn-frontend, longhorn-engine-manager, longhorn-replica-manager, longhorn-csi]
+
+# KubeVirt through the HyperConverged Cluster Operator (community catalog);
+# the CSV is pinned and its install plan approved explicitly.
+kubevirt_channel: stable
+kubevirt_csv: kubevirt-hyperconverged-operator.v1.18.1
+
+# Login provider: Authentik in its own container (tofu/authentik.tf),
+# Docker Compose with images pinned by digest. Authentik supports
+# PostgreSQL 14 to 18.
+authentik_version: 2026.11.0
+authentik_image: ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398
+authentik_postgres_image: docker.io/library/postgres:18.7-alpine3.25@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+authentik_host: auth.{{ cluster_domain }}
+# certbot's name of the Let's Encrypt certificate of authentik_host.
+authentik_acme_name: okd-auth
+authentik_dir: /opt/authentik
+# OpenShift refuses an issuer that ends with "/" (Authentik shows it
+# with one); the discovery URL works without it.
+authentik_issuer: https://{{ authentik_host }}/application/o/okd
+# Members of this Authentik group become cluster administrators.
+okd_admin_group: okd-admins
+okd_oauth_client_id: okd
+# Name of the identity provider in OKD (part of the callback URL).
+okd_idp_name: authentik
+# Administrator in Authentik (OKD_ADMIN_USER, OKD_ADMIN_PASSWORD,
+# optional OKD_ADMIN_EMAIL): member of okd_admin_group (cluster-admin in
+# OKD) and of "authentik Admins"; every deploy sets the password.
+okd_admin_user: "{{ lookup('ansible.builtin.env', 'OKD_ADMIN_USER') }}"
+okd_admin_password: "{{ lookup('ansible.builtin.env', 'OKD_ADMIN_PASSWORD') }}"
+okd_admin_email: "{{ lookup('ansible.builtin.env', 'OKD_ADMIN_EMAIL') | default(okd_admin_user ~ '@' ~ cluster_domain, true) }}"
+# Remove the installer's kubeadmin user (OKD_REMOVE_KUBEADMIN=true). Only
+# done once okd_admin_user logged in to OKD through Authentik; the
+# break-glass stays: the installer's login on the helper (okd_kubeconfig).
+okd_remove_kubeadmin: "{{ lookup('ansible.builtin.env', 'OKD_REMOVE_KUBEADMIN') | default('false', true) | bool }}"
+# etcd timing (OKD_ETCD_SPEED): Slower tolerates disks and networks that
+# are slower than etcd expects (consumer SSDs, no power-loss
+# protection) with longer heartbeat and election timeouts; Standard for
+# data-centre hardware.
+okd_etcd_speed: "{{ lookup('ansible.builtin.env', 'OKD_ETCD_SPEED') | default('Slower', true) }}"
+
+# Internal CA on the helper (Authentik's certificate; OKD trusts it for the
+# login). The key never leaves the helper.
+pki_dir: /opt/okd-ca
+# Separate CA for Longhorn's gRPC mesh: its peers trust only each other,
+# never a person's certificate.
+longhorn_pki_dir: /opt/okd-ca-longhorn
+# Extended key usages per certificate kind (as x509_certificate_info
+# names them): renewal also when a profile changed.
+pki_eku:
+  server: [TLS Web Server Authentication]
+  client: [TLS Web Client Authentication]
+  service: [TLS Web Client Authentication]
+  peer: [TLS Web Server Authentication, TLS Web Client Authentication]
+
+# What an installation is fixed to (okd_install refuses changes).
+okd_identity:
+  topology: "{{ topology }}"
+  cluster_name: "{{ cluster_name }}"
+  base_domain: "{{ base_domain }}"
+  okd_network: "{{ okd_network }}"
+  uplink_network: "{{ uplink_network }}"
+  pod_network: "{{ pod_network }}"
+  service_network: "{{ service_network }}"
+
+# Derived from the inventory (tofu/inventory.tf).
+sno: "{{ topology == 'sno' }}"
+control_plane_nodes: "{{ cluster_nodes | selectattr('role', 'equalto', 'control-plane') | list }}"
+worker_nodes: "{{ cluster_nodes | selectattr('role', 'equalto', 'worker') | list }}"
+bootstrap_nodes: "{{ cluster_nodes | selectattr('role', 'equalto', 'bootstrap') | list }}"
+# Workloads, ingress and the Longhorn disks: the workers, or the single
+# node.
+workload_nodes: "{{ control_plane_nodes if sno else worker_nodes }}"
+workload_role: "{{ 'master' if sno else 'worker' }}"
+ingress_nodes: "{{ workload_nodes }}"
+longhorn_replicas: "{{ [workload_nodes | length, 3] | min }}"
+# Nodes that join the cluster (Kubernetes node names).
+member_nodes: "{{ (control_plane_nodes + worker_nodes) | map(attribute='name') | list }}"

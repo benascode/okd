@@ -1,0 +1,179 @@
+---
+- name: Download the OKD installer and client
+  ansible.builtin.get_url:
+    url: "{{ okd_release_url }}/{{ item.file }}"
+    dest: "/root/{{ item.file }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    mode: "0600"
+  loop:
+    - { file: "openshift-install-linux-{{ okd_version }}.tar.gz", sha256: "{{ okd_installer_sha256 }}" }
+    - { file: "openshift-client-linux-{{ okd_version }}.tar.gz", sha256: "{{ okd_client_sha256 }}" }
+
+- name: Unpack openshift-install, oc and kubectl
+  ansible.builtin.unarchive:
+    src: "/root/{{ item.0 }}"
+    dest: /usr/local/bin
+    remote_src: true
+    include: "{{ item.1 }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - ["openshift-install-linux-{{ okd_version }}.tar.gz", ["openshift-install"]]
+    - ["openshift-client-linux-{{ okd_version }}.tar.gz", ["oc", "kubectl"]]
+
+- name: KUBECONFIG for root logins
+  ansible.builtin.copy:
+    dest: /etc/profile.d/okd.sh
+    content: "export KUBECONFIG={{ okd_kubeconfig }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the installation directory
+  ansible.builtin.file:
+    path: "{{ okd_install_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Check for existing Ignition configs
+  ansible.builtin.stat:
+    path: "{{ okd_install_dir }}/metadata.json"
+  register: okd_install_metadata
+
+# Topology, name, domain and networks are fixed by the installation:
+# changing them needs a destroy (DNS, load balancer and login would follow
+# the new values, the cluster would not).
+- name: Read the identity of the installation
+  ansible.builtin.slurp:
+    src: "{{ okd_install_dir }}/identity.json"
+  register: okd_install_identity
+  when: okd_install_metadata.stat.exists
+
+- name: Refuse a change of the identity
+  ansible.builtin.assert:
+    that: (okd_install_identity.content | b64decode | from_json) == okd_identity
+    fail_msg: The cluster identity changed (see playbooks/preflight.yml) - run the deploy with destroy first.
+  when: okd_install_metadata.stat.exists
+
+- name: Create the Ignition configs
+  when: not okd_install_metadata.stat.exists
+  block:
+    - name: Check the cluster identity
+      ansible.builtin.assert:
+        that:
+          - base_domain | length > 0
+          - control_plane_nodes | length == (1 if sno else 3)
+          - (worker_nodes | length == 0) if sno else (worker_nodes | length in [2, 3])
+          - admin_ssh_keys | length > 0
+        fail_msg: >-
+          BASE_DOMAIN, at least one admin SSH key and the nodes of the topology
+          (sno: one node; ha: three control plane nodes, two or three workers) are required.
+
+    - name: Write install-config.yaml (the installer consumes it)
+      ansible.builtin.template:
+        src: install-config.yaml.j2
+        dest: "{{ okd_install_dir }}/install-config.yaml"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Keep a copy of install-config.yaml
+      ansible.builtin.copy:
+        src: "{{ okd_install_dir }}/install-config.yaml"
+        dest: /root/install-config.yaml
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Create the manifests
+      ansible.builtin.command:
+        cmd: openshift-install create manifests --dir {{ okd_install_dir }}
+        creates: "{{ okd_install_dir }}/manifests"
+
+    - name: Keep workloads off the control plane (ha)
+      ansible.builtin.replace:
+        path: "{{ okd_install_dir }}/manifests/cluster-scheduler-02-config.yml"
+        regexp: "mastersSchedulable: true"
+        replace: "mastersSchedulable: false"
+      when: not sno
+
+    # Part of the installation: every node of the role - also a worker
+    # added later - gets the disk on its first boot.
+    - name: Add the Longhorn disk and iscsid to the nodes of the role
+      ansible.builtin.template:
+        src: 99-longhorn.yaml.j2
+        dest: "{{ okd_install_dir }}/openshift/99-{{ workload_role }}-longhorn.yaml"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Record the identity
+      ansible.builtin.copy:
+        dest: "{{ okd_install_dir }}/identity.json"
+        content: "{{ okd_identity | to_json }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Create the Ignition configs
+      ansible.builtin.command:
+        cmd: >-
+          openshift-install
+          {{ 'create single-node-ignition-config' if sno else 'create ignition-configs' }}
+          --dir {{ okd_install_dir }}
+        creates: "{{ okd_install_dir }}/metadata.json"
+
+- name: Read the installer's kubeconfig
+  ansible.builtin.slurp:
+    src: "{{ okd_installer_kubeconfig }}"
+  register: okd_install_kubeconfig
+  no_log: true
+
+- name: Kubeconfig of the automation (api-int)
+  ansible.builtin.copy:
+    dest: "{{ okd_kubeconfig }}"
+    content: >-
+      {{ okd_install_kubeconfig.content | b64decode
+         | replace('https://api.' ~ cluster_domain ~ ':', 'https://api-int.' ~ cluster_domain ~ ':') }}
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Check whether the cluster is installed
+  ansible.builtin.stat:
+    path: "{{ okd_install_dir }}/.installed"
+  register: okd_install_done
+
+- name: Publish the Ignition configs to the cluster network
+  ansible.builtin.copy:
+    src: "{{ okd_install_dir }}/{{ item }}.ign"
+    dest: "{{ web_root }}/ignition/{{ item }}.ign"
+    remote_src: true
+    owner: root
+    group: www-data
+    mode: "0640"
+  loop: "{{ okd_install_published }}"
+  vars:
+    # sno: the live system installs itself (bootstrap in place); its
+    # config holds secrets and is never published after the installation.
+    okd_install_published: >-
+      {{ ([] if okd_install_done.stat.exists else ['bootstrap-in-place-for-live-iso']) if sno else
+         ['master', 'worker'] + (['bootstrap'] if bootstrap_nodes | length > 0 else []) }}
+
+# The bootstrap configs hold cluster secrets: only while they are needed.
+- name: Withdraw the bootstrap config
+  ansible.builtin.file:
+    path: "{{ web_root }}/ignition/bootstrap.ign"
+    state: absent
+  when: bootstrap_nodes | length == 0
+
+- name: Withdraw the live config of the single node
+  ansible.builtin.file:
+    path: "{{ web_root }}/ignition/bootstrap-in-place-for-live-iso.ign"
+    state: absent
+  when: okd_install_done.stat.exists

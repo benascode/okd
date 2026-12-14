@@ -1,0 +1,92 @@
+---
+# Issues or renews a certificate signed by the CA on the helper. The key
+# is made and stays on this host; only the request travels.
+# Vars: pki_cert_dir, pki_cert_name, pki_cert_kind (server, client),
+#       pki_cert_dns (server, peer: list), pki_cert_ips (peer: list),
+#       pki_cert_cn (client, service: name), pki_cert_owner (uid or name
+#       that reads the key).
+#       pki_ca_dir (default pki_dir: the CA that signs).
+# Adds pki_cert_name to pki_changed (for the caller's handlers).
+- name: Key of {{ pki_cert_name }}
+  community.crypto.openssl_privatekey:
+    path: "{{ pki_cert_dir }}/{{ pki_cert_name }}.key"
+    type: ECC
+    curve: secp384r1
+    owner: "{{ pki_cert_owner | default('root') }}"
+    group: "{{ pki_cert_owner | default('root') }}"
+    mode: "0600"
+
+- name: Check the certificate of {{ pki_cert_name }}
+  ansible.builtin.stat:
+    path: "{{ pki_cert_dir }}/{{ pki_cert_name }}.crt"
+  register: pki_cert_stat
+
+- name: Read the current CA (on the helper)
+  community.crypto.x509_certificate_info:
+    path: "{{ pki_ca_dir | default(pki_dir) }}/ca.crt"
+  delegate_to: okd-helper
+  register: pki_ca
+
+- name: Read the key of {{ pki_cert_name }}
+  community.crypto.openssl_privatekey_info:
+    path: "{{ pki_cert_dir }}/{{ pki_cert_name }}.key"
+  register: pki_key_info
+  no_log: true
+
+- name: Read the certificate of {{ pki_cert_name }}
+  community.crypto.x509_certificate_info:
+    path: "{{ pki_cert_dir }}/{{ pki_cert_name }}.crt"
+    valid_at:
+      renew: +30d
+  register: pki_cert_info
+  when: pki_cert_stat.stat.exists
+
+# New, expiring within 30 days, other names, another key, or not issued
+# by the current CA (authority key id = the CA's subject key id).
+- name: Decide on a new certificate
+  ansible.builtin.set_fact:
+    pki_cert_due: >-
+      {{ not pki_cert_stat.stat.exists
+         or not pki_cert_info.valid_at.renew
+         or (pki_cert_info.subject_alt_name | default([], true) | sort)
+            != ((pki_cert_dns | default([]) | map('regex_replace', '^', 'DNS:') | list)
+                + (pki_cert_ips | default([]) | map('regex_replace', '^', 'IP:') | list)) | sort
+         or pki_cert_info.public_key != pki_key_info.public_key
+         or pki_cert_info.subject.commonName | default('') != pki_cert_cn | default(pki_cert_dns[0])
+         or (pki_cert_info.subject.organizationalUnitName | default('')) != ('okd-service' if pki_cert_kind in ['service', 'peer'] else '')
+         or (pki_cert_info.extended_key_usage | default([], true) | sort) != (pki_eku[pki_cert_kind] | sort)
+         or pki_cert_info.authority_key_identifier | default('', true) != pki_ca.subject_key_identifier }}
+
+- name: Signing request of {{ pki_cert_name }}
+  community.crypto.openssl_csr_pipe:
+    privatekey_path: "{{ pki_cert_dir }}/{{ pki_cert_name }}.key"
+    common_name: "{{ pki_cert_cn | default(pki_cert_dns[0]) }}"
+  register: pki_csr
+  when: pki_cert_due | bool
+
+# The CA decides names and usage; the request only proves the key.
+- name: Sign the request on the helper ({{ pki_cert_name }})
+  ansible.builtin.command:
+    argv: >-
+      {{ ['okdctl', 'pki', 'sign', '--dir', pki_ca_dir | default(pki_dir), '--kind', pki_cert_kind]
+         + (['--name', pki_cert_cn] if pki_cert_kind in ['client', 'service'] else ['--dns', pki_cert_dns | join(',')])
+         + (['--ip', pki_cert_ips | join(',')] if pki_cert_ips | default([]) | length > 0 else []) }}
+    stdin: "{{ pki_csr.csr }}"
+  delegate_to: okd-helper
+  register: pki_signed
+  changed_when: true
+  when: pki_cert_due | bool
+
+- name: Write the certificate of {{ pki_cert_name }}
+  ansible.builtin.copy:
+    dest: "{{ pki_cert_dir }}/{{ pki_cert_name }}.crt"
+    content: "{{ pki_signed.stdout }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when: pki_cert_due | bool
+
+- name: Remember the new certificate
+  ansible.builtin.set_fact:
+    pki_changed: "{{ pki_changed | default([]) + [pki_cert_name] }}"
+  when: pki_cert_due | bool

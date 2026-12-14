@@ -1,0 +1,153 @@
+---
+# Removes workers from the cluster before OpenTofu deletes their VMs
+# (okdctl ci deploy passes -e '{"decommission": ["okd-worker-03"]}').
+- name: Decommission workers
+  hosts: helper
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ okd_kubeconfig }}"
+    PATH: /usr/local/bin:/usr/bin:/bin
+  vars:
+    decommission: []
+  tasks:
+    - name: Refuse anything but workers
+      ansible.builtin.assert:
+        that: decommission | select('match', '^okd-worker-') | list | length == decommission | length
+        fail_msg: Only workers are removed by a deploy.
+
+    - name: Check whether the cluster is installed
+      ansible.builtin.stat:
+        path: "{{ okd_install_dir }}/.installed"
+      register: decommission_installed
+
+    - name: Drain and delete the nodes
+      when: decommission_installed.stat.exists
+      block:
+        # Longhorn: the remaining nodes must hold every volume's replicas;
+        # the replicas move away before the node (and its disk) goes.
+        - name: Read the Longhorn volumes
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ okd_kubeconfig }}"
+            api_version: longhorn.io/v1beta2
+            kind: Volume
+            namespace: longhorn-system
+          register: decommission_volumes
+
+        - name: Check that the remaining nodes can hold the replicas
+          ansible.builtin.assert:
+            that: decommission_replicas | int <= decommission_remaining | int
+            fail_msg: >-
+              Volumes need {{ decommission_replicas }} replicas on distinct nodes, only
+              {{ decommission_remaining }} would remain: lower the replica count first.
+          vars:
+            decommission_replicas: "{{ decommission_volumes.resources | map(attribute='spec.numberOfReplicas') | max | default(0) }}"
+            decommission_remaining: "{{ (workload_nodes | map(attribute='name') | difference(decommission)) | length }}"
+
+        - name: Read the Longhorn nodes
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ okd_kubeconfig }}"
+            api_version: longhorn.io/v1beta2
+            kind: Node
+            namespace: longhorn-system
+          register: decommission_lh_nodes
+
+        # Every leaving node Longhorn knows - with or without volumes.
+        - name: Stop scheduling to the nodes and evict their data
+          kubernetes.core.k8s:
+            kubeconfig: "{{ okd_kubeconfig }}"
+            state: patched
+            api_version: longhorn.io/v1beta2
+            kind: Node
+            namespace: longhorn-system
+            name: "{{ item }}"
+            definition:
+              spec:
+                allowScheduling: false
+                evictionRequested: true
+          loop: "{{ decommission_lh_nodes.resources | map(attribute='metadata.name') | select('in', decommission) | list }}"
+
+        # Replicas and backing images: the disks report what is still
+        # scheduled on them.
+        - name: Wait until the disks of the nodes are empty
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ okd_kubeconfig }}"
+            api_version: longhorn.io/v1beta2
+            kind: Node
+            namespace: longhorn-system
+          register: decommission_lh_wait
+          vars:
+            decommission_disks: >-
+              {{ decommission_lh_wait.resources | selectattr('metadata.name', 'in', decommission)
+                 | map(attribute='status.diskStatus') | map('default', {}, true) | map('dict2items')
+                 | flatten | map(attribute='value') | list }}
+          # Every disk must report (an unready disk reports nothing).
+          until: >-
+            decommission_lh_wait.resources | selectattr('metadata.name', 'in', decommission)
+              | map(attribute='spec.disks') | map('default', {}, true) | map('length') | sum
+              == decommission_disks | length
+            and decommission_disks | selectattr('conditions', 'defined') | map(attribute='conditions')
+              | map('items2dict', key_name='type', value_name='status') | map(attribute='Ready', default='False')
+              | reject('equalto', 'True') | list | length == 0
+            and decommission_disks | map(attribute='scheduledReplica') | map('default', {}, true) | map('length') | sum == 0
+            and decommission_disks | map(attribute='scheduledBackingImage') | map('default', {}, true) | map('length') | sum == 0
+          retries: 180
+          delay: 20
+
+        # Independent of the disk status: no replica object names the nodes.
+        - name: Check that no replica is left on the nodes
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ okd_kubeconfig }}"
+            api_version: longhorn.io/v1beta2
+            kind: Replica
+            namespace: longhorn-system
+          register: decommission_replicas_left
+          failed_when: >-
+            decommission_replicas_left.resources | map(attribute='spec.nodeID') | select('in', decommission) | list | length > 0
+          retries: 30
+          delay: 20
+          until: decommission_replicas_left is not failed
+
+        - name: Mark the nodes unschedulable
+          ansible.builtin.command:
+            argv: [oc, adm, cordon, "{{ item }}"]
+          loop: "{{ decommission }}"
+          register: decommission_cordon
+          changed_when: "'cordoned' in decommission_cordon.stdout and 'already' not in decommission_cordon.stdout"
+          failed_when: decommission_cordon.rc != 0 and 'NotFound' not in decommission_cordon.stderr
+
+        # Longhorn moves the replicas away; the volumes stay available.
+        - name: Drain the nodes
+          ansible.builtin.command:
+            argv: [oc, adm, drain, "{{ item }}", --ignore-daemonsets, --delete-emptydir-data, --timeout=20m]
+          loop: "{{ decommission }}"
+          register: decommission_drain
+          changed_when: true
+          failed_when: decommission_drain.rc != 0 and 'NotFound' not in decommission_drain.stderr
+
+        - name: Delete the nodes
+          ansible.builtin.command:
+            argv: [oc, delete, node, "{{ item }}", --ignore-not-found]
+          loop: "{{ decommission }}"
+          changed_when: true
+
+        - name: Remove the nodes from Longhorn
+          ansible.builtin.command:
+            argv: [oc, -n, longhorn-system, delete, nodes.longhorn.io, "{{ item }}", --ignore-not-found]
+          loop: "{{ decommission_lh_nodes.resources | map(attribute='metadata.name') | select('in', decommission) | list }}"
+          changed_when: true
+
+    # A node added again under the same name installs anew.
+    - name: Read the enrolled nodes
+      ansible.builtin.slurp:
+        src: "{{ okd_install_dir }}/enrolled-nodes"
+      register: decommission_enrolled
+      when: decommission_installed.stat.exists
+
+    - name: Forget the nodes
+      ansible.builtin.copy:
+        dest: "{{ okd_install_dir }}/enrolled-nodes"
+        content: "{{ ((decommission_enrolled.content | b64decode).split() | difference(decommission)) | join('\n') }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      when: decommission_installed.stat.exists

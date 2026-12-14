@@ -1,0 +1,63 @@
+---
+- name: Install the helper packages
+  ansible.builtin.apt:
+    name:
+      - dnsmasq
+      - haproxy
+      - nginx-light
+      - nftables
+      - python3-kubernetes
+      - python3-cryptography
+      - ca-certificates
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    install_recommends: false
+
+- name: Route between the cluster network and the uplink
+  ansible.posix.sysctl:
+    name: net.ipv4.ip_forward
+    value: "1"
+    sysctl_file: /etc/sysctl.d/90-okd.conf
+    state: present
+    reload: true
+
+- name: Configure nftables (forwarding and NAT for the cluster network)
+  ansible.builtin.template:
+    src: nftables.conf.j2
+    dest: /etc/nftables.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: nft -c -f %s
+  notify: Reload nftables
+
+- name: Enable nftables
+  ansible.builtin.systemd_service:
+    name: nftables
+    enabled: true
+    state: started
+
+# The reload handler is lost when a run stops between the template and
+# the end of the play: the loaded rules are checked every run.
+- name: Check that the rules are loaded
+  ansible.builtin.command:
+    argv: [nft, list, table, inet, okd]
+  register: helper_base_nft
+  changed_when: false
+  failed_when: false
+
+- name: Load the rules
+  ansible.builtin.systemd_service:
+    name: nftables
+    state: reloaded
+  when: helper_base_nft.rc != 0
+
+# Approves the node certificates and runs the internal CA.
+- name: Install okdctl
+  ansible.builtin.copy:
+    src: "{{ lookup('ansible.builtin.env', 'OKDCTL') }}"
+    dest: /usr/local/bin/okdctl
+    owner: root
+    group: root
+    mode: "0755"

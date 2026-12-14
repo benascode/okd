@@ -1,0 +1,36 @@
+# {{ ansible_managed }}
+# Second disk (/dev/vdb) of every {{ workload_role }} node as /var/lib/longhorn, and iscsid
+# for Longhorn volumes.
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  name: 99-{{ workload_role }}-longhorn
+  labels:
+    machineconfiguration.openshift.io/role: {{ workload_role }}
+spec:
+  config:
+    ignition:
+      version: 3.4.0
+    storage:
+      filesystems:
+        - device: /dev/vdb
+          format: xfs
+          label: longhorn
+          wipeFilesystem: false
+          path: /var/lib/longhorn
+    systemd:
+      units:
+        - name: var-lib-longhorn.mount
+          enabled: true
+          contents: |
+            [Unit]
+            Before=local-fs.target
+            [Mount]
+            What=/dev/disk/by-label/longhorn
+            Where=/var/lib/longhorn
+            Type=xfs
+            Options=defaults,prjquota
+            [Install]
+            WantedBy=local-fs.target
+        - name: iscsid.service
+          enabled: true

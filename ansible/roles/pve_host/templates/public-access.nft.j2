@@ -1,0 +1,19 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }}
+# Public access: {{ pve_host_public_ports | join(', ') }} on this node's own
+# addresses, from the admin networks only, go to HAProxy on the helper.
+table ip okd_public
+delete table ip okd_public
+
+table ip okd_public {
+  set admin {
+    type ipv4_addr
+    flags interval
+    elements = { {{ pve_host_public_sources | join(', ') }} }
+  }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    ip saddr @admin fib daddr type local tcp dport { {{ pve_host_public_ports | join(', ') }} } dnat to {{ pve_host_public_target }}
+  }
+}

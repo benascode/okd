@@ -1,0 +1,18 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }}
+# The cluster network reaches the internet through the uplink (NAT);
+# nothing from the uplink is forwarded into the cluster network.
+flush ruleset
+
+table inet okd {
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    ct state established,related accept
+    iifname "{{ helper_interface }}" oifname "{{ uplink_interface }}" ip saddr {{ okd_network }} accept
+  }
+
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "{{ uplink_interface }}" ip saddr {{ okd_network }} masquerade
+  }
+}

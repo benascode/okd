@@ -1,0 +1,15 @@
+---
+- name: Configure dnsmasq (cluster DNS and DHCP)
+  ansible.builtin.template:
+    src: okd.conf.j2
+    dest: /etc/dnsmasq.d/okd.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart dnsmasq
+
+- name: Enable dnsmasq
+  ansible.builtin.systemd_service:
+    name: dnsmasq
+    enabled: true
+    state: started

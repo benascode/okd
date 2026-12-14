@@ -1,0 +1,92 @@
+---
+# Installation steps on the helper.
+#   -e okd_phase=bootstrap  wait until the control plane runs without the bootstrap node
+#   -e okd_phase=finish     approve the node certificates, wait for the installation
+# "finish" on an installed cluster only approves new nodes (added workers).
+- name: OKD installation
+  hosts: helper
+  gather_facts: false
+  vars:
+    okd_phase: finish
+  environment:
+    KUBECONFIG: "{{ okd_kubeconfig }}"
+    PATH: /usr/local/bin:/usr/bin:/bin
+  tasks:
+    - name: Check whether the cluster is installed
+      ansible.builtin.stat:
+        path: "{{ okd_install_dir }}/.installed"
+      register: okd_installed
+
+    - name: Wait for the bootstrap to complete
+      ansible.builtin.command:
+        cmd: openshift-install wait-for bootstrap-complete --dir {{ okd_install_dir }} --log-level info
+      async: 4200
+      poll: 30
+      changed_when: false
+      when: okd_phase == 'bootstrap'
+
+    # Only now may the bootstrap node go (okdctl ci deploy reads it).
+    - name: Record the completed bootstrap
+      ansible.builtin.copy:
+        dest: "{{ okd_install_dir }}/.bootstrap-complete"
+        content: "done\n"
+        owner: root
+        group: root
+        mode: "0600"
+      when: okd_phase == 'bootstrap'
+
+    - name: Approve the certificates of the nodes until all are Ready
+      ansible.builtin.command:
+        cmd: >-
+          okdctl cluster approve-csrs
+          --nodes {{ okd_members | map(attribute='name') | zip(okd_members | map(attribute='ip')) | map('join', '=') | join(',') }}
+          --domain {{ cluster_domain }}
+          --timeout {{ '20m' if okd_installed.stat.exists else '60m' }}
+          --state {{ okd_install_dir }}/csr-enrolling.json
+      vars:
+        okd_members: "{{ control_plane_nodes + worker_nodes }}"
+      async: 4200
+      poll: 30
+      register: okd_approve
+      changed_when: "'approved' in okd_approve.stdout"
+      when: okd_phase == 'finish'
+
+    - name: Wait for the installation to complete
+      ansible.builtin.command:
+        cmd: openshift-install wait-for install-complete --dir {{ okd_install_dir }} --log-level info
+      async: 4200
+      poll: 30
+      changed_when: true
+      when: okd_phase == 'finish' and not okd_installed.stat.exists
+
+    # These nodes boot from disk from now on (no reinstall over PXE).
+    - name: Record the enrolled nodes
+      ansible.builtin.copy:
+        dest: "{{ okd_install_dir }}/enrolled-nodes"
+        content: "{{ member_nodes | join('\n') }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      when: okd_phase == 'finish'
+
+    # Publish the scripts of the enrolled nodes now, not only in the next run.
+    - name: Withdraw the installer scripts of the enrolled nodes
+      ansible.builtin.include_role:
+        name: pxe
+      when: okd_phase == 'finish'
+
+    # Secrets: the live config of the single node is not needed anymore.
+    - name: Withdraw the live config of the single node
+      ansible.builtin.file:
+        path: "{{ web_root }}/ignition/bootstrap-in-place-for-live-iso.ign"
+        state: absent
+      when: okd_phase == 'finish'
+
+    - name: Mark the cluster as installed
+      ansible.builtin.copy:
+        dest: "{{ okd_install_dir }}/.installed"
+        content: "{{ okd_version }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      when: okd_phase == 'finish'

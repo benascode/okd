@@ -1,0 +1,36 @@
+# {{ ansible_managed }}
+# Boot files and Ignition configs for the cluster nodes, only on the
+# cluster network and only for the node addresses.
+server {
+    listen {{ helper_address }}:{{ web_port }};
+    server_name _;
+    root {{ web_root }};
+    autoindex off;
+
+    location /pxe/ {
+        allow {{ okd_network }};
+        deny all;
+        try_files $uri =404;
+    }
+
+    # Secrets: the bootstrap config only for the bootstrap node, the node
+    # configs only for the cluster nodes.
+    location = /ignition/bootstrap.ign {
+{% for n in bootstrap_nodes %}
+        allow {{ n.ip }};
+{% endfor %}
+        deny all;
+    }
+
+    location /ignition/ {
+{% for n in cluster_nodes %}
+        allow {{ n.ip }};
+{% endfor %}
+        deny all;
+        try_files $uri =404;
+    }
+
+    location / {
+        deny all;
+    }
+}

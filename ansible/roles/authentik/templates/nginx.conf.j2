@@ -1,0 +1,85 @@
+# {{ ansible_managed }}
+# Front of Authentik ({{ authentik_host }}). The helper passes the TLS
+# connections through by server name and announces the client address
+# with PROXY protocol v2.
+#   - Browsers need a client certificate of the internal CA (okdctl auth
+#     client-cert); revoked ones are refused (revocation list).
+#   - The OAuth server of OKD cannot show one: only its back-channel
+#     endpoints are open, and only to the cluster nodes.
+#   - nginx -> Authentik: TLS 1.3, the server certificate is verified.
+#   - Server certificate: {{ "Let's Encrypt (certbot, DNS-01)" if acme_enabled | bool else "internal CA" }}.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    "" close;
+}
+
+upstream authentik {
+    server 127.0.0.1:9443;
+    keepalive 16;
+}
+
+server {
+    listen 443 ssl proxy_protocol;
+    http2 on;
+    server_name {{ authentik_host }};
+
+    set_real_ip_from {{ helper_address }};
+    real_ip_header proxy_protocol;
+
+{% if acme_enabled | bool %}
+    ssl_certificate /etc/letsencrypt/live/{{ authentik_acme_name }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ authentik_acme_name }}/privkey.pem;
+{% else %}
+    ssl_certificate {{ authentik_dir }}/tls/nginx.crt;
+    ssl_certificate_key {{ authentik_dir }}/tls/nginx.key;
+{% endif %}
+    ssl_protocols TLSv1.3;
+    ssl_session_tickets off;
+    ssl_client_certificate {{ authentik_dir }}/tls/ca.crt;
+    ssl_crl {{ authentik_dir }}/tls/crl.pem;
+    ssl_verify_client optional;
+    ssl_verify_depth 1;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    client_max_body_size 25m;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_ssl_protocols TLSv1.3;
+    proxy_ssl_server_name on;
+    proxy_ssl_name {{ authentik_host }};
+    proxy_ssl_verify on;
+    proxy_ssl_verify_depth 1;
+    proxy_ssl_trusted_certificate {{ authentik_dir }}/tls/ca.crt;
+    proxy_ssl_session_reuse on;
+
+    # Back channel of the OKD OAuth server (discovery, keys, token,
+    # user info): cluster nodes only, no client certificate.
+    location ~ ^/application/o/(okd/\.well-known/openid-configuration|okd/jwks/|token/|userinfo/)$ {
+{% for n in hostvars['okd-helper'].cluster_nodes %}
+        allow {{ n.ip }};
+{% endfor %}
+        deny all;
+        proxy_pass https://authentik;
+    }
+
+    # A person's certificate only (service certificates carry
+    # OU=okd-service).
+    set $okd_person "$ssl_client_verify";
+    if ($ssl_client_s_dn ~ "OU=okd-service") {
+        set $okd_person "SERVICE";
+    }
+
+    location / {
+        if ($okd_person != SUCCESS) {
+            return 403;
+        }
+        proxy_pass https://authentik;
+    }
+}

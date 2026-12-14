@@ -1,0 +1,22 @@
+---
+# Internal CA on the helper (okdctl pki): signs the certificates of
+# Authentik, its database and the admins' browsers. The CA key never
+# leaves the helper. The revocation list is renewed on every run.
+- name: Create the CAs unless they exist; renew the revocation lists
+  ansible.builtin.command:
+    argv: [okdctl, pki, init, --dir, "{{ item.dir }}", --name, "{{ cluster_name }} {{ item.name }}"]
+  loop:
+    - { dir: "{{ pki_dir }}", name: internal CA }
+    - { dir: "{{ longhorn_pki_dir }}", name: Longhorn CA }
+  changed_when: false
+
+- name: Read the CA certificate and revocation list
+  ansible.builtin.slurp:
+    src: "{{ pki_dir }}/{{ item }}"
+  loop: [ca.crt, crl.pem]
+  register: pki_files
+
+- name: Remember them for the other hosts
+  ansible.builtin.set_fact:
+    pki_ca_pem: "{{ pki_files.results[0].content | b64decode }}"
+    pki_crl_pem: "{{ pki_files.results[1].content | b64decode }}"

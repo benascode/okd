@@ -1,0 +1,43 @@
+---
+# Server certificate of Let's Encrypt for authentik_host: certbot (Debian
+# packages) with DNS-01 at Cloudflare. The certbot timer renews it and
+# reloads nginx, independent of deploys. Client certificates stay with
+# the internal CA (mTLS).
+- name: Install certbot with the Cloudflare plugin
+  ansible.builtin.apt:
+    name: [certbot, python3-certbot-dns-cloudflare]
+    state: present
+
+- name: Cloudflare token for certbot
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/okd-cloudflare.ini
+    content: "dns_cloudflare_api_token = {{ acme_cloudflare_token }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Request the certificate
+  ansible.builtin.command:
+    argv:
+      - certbot
+      - certonly
+      - --non-interactive
+      - --agree-tos
+      - --register-unsafely-without-email
+      - --server={{ acme_server }}
+      - --dns-cloudflare
+      - --dns-cloudflare-credentials=/etc/letsencrypt/okd-cloudflare.ini
+      - --dns-cloudflare-propagation-seconds=30
+      - --key-type=ecdsa
+      - --cert-name={{ authentik_acme_name }}
+      - --domain={{ authentik_host }}
+      - --deploy-hook=systemctl reload nginx
+    creates: /etc/letsencrypt/live/{{ authentik_acme_name }}/fullchain.pem
+  notify: Reload nginx
+
+- name: Renew automatically
+  ansible.builtin.systemd_service:
+    name: certbot.timer
+    enabled: true
+    state: started

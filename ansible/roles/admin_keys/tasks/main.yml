@@ -1,0 +1,19 @@
+---
+# ADMIN_SSH_KEYS for the user core on installed nodes: install-config
+# sets them only at the installation; the machine configs of the
+# installer carry them afterwards (removed keys go as well).
+- name: SSH keys of core on the nodes
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    api_version: machineconfiguration.openshift.io/v1
+    kind: MachineConfig
+    name: "99-{{ item }}-ssh"
+    definition:
+      spec:
+        config:
+          passwd:
+            users:
+              - name: core
+                sshAuthorizedKeys: "{{ admin_ssh_keys }}"
+  loop: "{{ ['master'] if sno else ['master', 'worker'] }}"

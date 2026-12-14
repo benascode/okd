@@ -1,0 +1,6 @@
+---
+self-hosted-runner:
+  labels:
+    - okd-runner
+    # GitHub-hosted image newer than the actionlint label list.
+    - ubuntu-26.04

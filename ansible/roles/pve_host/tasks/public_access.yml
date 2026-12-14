@@ -1,0 +1,86 @@
+---
+# HTTPS (console, apps, Authentik) and the API on node 1's public address
+# are forwarded to HAProxy on the helper - for the admin networks only.
+# Other sources reach the node itself, where nothing listens on these
+# ports and the firewall drops them. Own nftables table, independent of
+# the Proxmox firewall; a systemd unit loads it at boot.
+- name: Decide on public access
+  ansible.builtin.set_fact:
+    pve_host_public_sources: "{{ pve_host_admin_sources | select('match', '^[0-9.]+(/[0-9]+)?$') | list }}"
+    pve_host_public_enabled: >-
+      {{ pve_host_public_access | bool and inventory_hostname == pve_host_public_node
+         and (pve_host_admin_sources | select('match', '^[0-9.]+(/[0-9]+)?$') | list | length > 0) }}
+
+- name: Forward the public ports to the helper
+  when: pve_host_public_enabled | bool
+  block:
+    - name: Write the forwarding rules
+      ansible.builtin.template:
+        src: public-access.nft.j2
+        dest: /etc/okd-public-access.nft
+        owner: root
+        group: root
+        mode: "0600"
+      register: pve_host_public_rules
+
+    - name: Install the unit that loads them
+      ansible.builtin.template:
+        src: okd-public-access.service.j2
+        dest: /etc/systemd/system/okd-public-access.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: pve_host_public_unit
+
+    # Also when the table is missing (deleted by hand, or a run stopped
+    # before the restart).
+    - name: Check the loaded table
+      ansible.builtin.command: nft list table ip okd_public
+      register: pve_host_public_loaded
+      changed_when: false
+      failed_when: false
+
+    - name: Load the forwarding rules
+      ansible.builtin.systemd_service:
+        name: okd-public-access
+        enabled: true
+        state: restarted
+        daemon_reload: "{{ pve_host_public_unit is changed }}"
+      when: >-
+        pve_host_public_rules is changed or pve_host_public_unit is changed
+        or pve_host_public_loaded.rc != 0
+
+- name: Remove public access
+  when: not pve_host_public_enabled | bool
+  block:
+    - name: Check for the unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/okd-public-access.service
+      register: pve_host_public_unit_file
+
+    - name: Stop the forwarding
+      ansible.builtin.systemd_service:
+        name: okd-public-access
+        enabled: false
+        state: stopped
+      when: pve_host_public_unit_file.stat.exists
+
+    - name: Remove the unit and the rules
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/okd-public-access.service
+        - /etc/okd-public-access.nft
+      notify: Reload systemd
+
+    - name: Check for a loaded table
+      ansible.builtin.command: nft list table ip okd_public
+      register: pve_host_public_left
+      changed_when: false
+      failed_when: false
+
+    - name: Delete the loaded table
+      ansible.builtin.command: nft delete table ip okd_public
+      when: pve_host_public_left.rc == 0
+      changed_when: true

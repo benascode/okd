@@ -1,0 +1,15 @@
+---
+# Cluster add-ons, applied with the installer's kubeconfig on the helper.
+# The login comes before KubeVirt: an operator catalog problem never
+# blocks it.
+- name: Cluster add-ons
+  hosts: helper
+  gather_facts: false
+  roles:
+    - etcd
+    - admin_keys
+    - longhorn
+    - oidc
+    - kubevirt
+    - monitoring
+    - acme

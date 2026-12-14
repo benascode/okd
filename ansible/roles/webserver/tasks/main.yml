@@ -1,0 +1,40 @@
+---
+- name: Create the web root for PXE and Ignition files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: www-data
+    mode: "0750"
+  loop:
+    - "{{ web_root }}"
+    - "{{ web_root }}/pxe"
+    - "{{ web_root }}/ignition"
+
+- name: Configure nginx (cluster network only)
+  ansible.builtin.template:
+    src: okd.conf.j2
+    dest: /etc/nginx/sites-available/okd
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Enable the okd site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/okd
+    dest: /etc/nginx/sites-enabled/okd
+    state: link
+  notify: Reload nginx
+
+- name: Disable the default site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: Enable nginx
+  ansible.builtin.systemd_service:
+    name: nginx
+    enabled: true
+    state: started

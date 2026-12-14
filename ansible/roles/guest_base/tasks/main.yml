@@ -1,0 +1,61 @@
+---
+# Common to the containers (helper, Authentik).
+
+# The cluster network runs VXLAN inside WireGuard (MTU node_mtu). Proxmox
+# sets the MTU on the veth, but ifupdown2 in the container resets every
+# interface without an "mtu" line to 1500 - and larger packets get lost
+# (downloads hang). Its policy sets the default for the container (the
+# uplink does not mind the smaller MTU). Before anything downloads.
+- name: Default MTU of the container interfaces
+  ansible.builtin.copy:
+    dest: /etc/network/ifupdown2/policy.d/okd-mtu.json
+    content: '{"address": {"defaults": {"mtu": "{{ node_mtu }}"}}}'
+    owner: root
+    group: root
+    mode: "0644"
+
+# Checked against the interfaces of Proxmox (eth*; Docker adds its own),
+# not on a change: a run that stops
+# after the copy must not leave the old MTU in place.
+- name: Read the MTU of the interfaces
+  ansible.builtin.command:
+    argv: [ip, -o, link, show]
+  register: guest_base_links
+  changed_when: false
+
+- name: Apply the MTU
+  ansible.builtin.command:
+    argv: [ifreload, -a]
+  changed_when: true
+  when: >-
+    guest_base_links.stdout_lines | select('search', '^[0-9]+: eth[0-9]+[@:]')
+    | reject('search', ' mtu ' ~ node_mtu ~ ' ') | list | length > 0
+
+# OpenTofu sets the keys only when it creates a container (a change there
+# would replace it): later changes of ADMIN_SSH_KEYS arrive here.
+- name: Authorized keys of root (Ansible key from the runner, admins)
+  ansible.builtin.copy:
+    dest: /root/.ssh/authorized_keys
+    content: "{{ ([ansible_pub_key] + admin_ssh_keys) | join('\n') }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name: unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    install_recommends: false
+
+- name: Daily security updates
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      // Managed by Ansible (okd) - changes are overwritten.
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+    owner: root
+    group: root
+    mode: "0644"

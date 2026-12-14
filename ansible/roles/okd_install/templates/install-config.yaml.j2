@@ -1,0 +1,36 @@
+# {{ ansible_managed }}
+apiVersion: v1
+baseDomain: {{ base_domain }}
+metadata:
+  name: {{ cluster_name }}
+compute:
+  - name: worker
+    hyperthreading: Enabled
+    # The workers are created by OpenTofu, not by the installer.
+    replicas: 0
+controlPlane:
+  name: master
+  hyperthreading: Enabled
+  replicas: {{ control_plane_nodes | length }}
+networking:
+  networkType: OVNKubernetes
+  clusterNetwork:
+    - cidr: {{ pod_network }}
+      hostPrefix: {{ pod_host_prefix }}
+  serviceNetwork:
+    - {{ service_network }}
+  machineNetwork:
+    - cidr: {{ okd_network }}
+platform:
+  none: {}
+{% if sno %}
+# Single node: the live system writes the installed system to this disk.
+bootstrapInPlace:
+  installationDisk: /dev/vda
+{% endif %}
+# OKD pulls from public registries: a placeholder pull secret is enough.
+pullSecret: '{"auths":{"fake":{"auth":"aWQ6cGFzcw=="}}}'
+sshKey: |
+{% for key in admin_ssh_keys %}
+  {{ key }}
+{% endfor %}

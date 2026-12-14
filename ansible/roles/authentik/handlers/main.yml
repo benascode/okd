@@ -1,0 +1,23 @@
+---
+# Order matters: Authentik restarts (database certificates), then loads
+# its web certificate through the blueprint, then nginx reloads.
+- name: Restart Authentik
+  community.docker.docker_compose_v2:
+    project_src: "{{ authentik_dir }}"
+    state: restarted
+    wait: true
+    wait_timeout: 600
+  listen: certificate changed
+
+- name: Apply the blueprint
+  ansible.builtin.command:
+    cmd: docker compose exec -T worker ak apply_blueprint custom/okd.yaml
+    chdir: "{{ authentik_dir }}"
+  changed_when: true
+  listen: certificate changed
+
+- name: Reload nginx
+  ansible.builtin.systemd_service:
+    name: nginx
+    state: reloaded
+  listen: certificate changed

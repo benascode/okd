@@ -1,0 +1,8 @@
+---
+# Hardening of the Proxmox VE nodes (okdctl ci deploy runs it after
+# "pve apply"; inventory/pve.yml is written by okdctl).
+- name: Proxmox VE nodes
+  hosts: pve
+  gather_facts: true
+  roles:
+    - pve_host

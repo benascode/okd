@@ -1,0 +1,20 @@
+---
+# Silences for alerts that are expected in this setup (see README).
+monitoring_silence_marker: "[okd]"
+monitoring_silence_duration: 87600h
+monitoring_expected_alerts:
+  insights:
+    why: OKD has no Insights operator configuration (capability cannot be removed after installation)
+    matchers: [alertname=InsightsDisabled]
+  samples:
+    why: no Red Hat pull secret; the OKD samples come from public registries and import fine
+    matchers: [alertname=SamplesMissingTBRCredential]
+  receivers:
+    why: no notification receiver configured (alerts are read in the console)
+    matchers: [alertname=AlertmanagerReceiversNotConfigured]
+  longhorn-pdb:
+    why: Longhorn keeps a budget of 0 per instance manager and releases it when a node is cordoned
+    matchers:
+      - alertname=PodDisruptionBudgetAtLimit
+      - namespace=longhorn-system
+      - poddisruptionbudget=~instance-manager-.*

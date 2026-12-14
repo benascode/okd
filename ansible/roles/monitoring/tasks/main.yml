@@ -1,0 +1,48 @@
+---
+# Alertmanager of the platform monitoring with OKD's default routes
+# (notification receivers go into the template).
+- name: Configure Alertmanager
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: alertmanager-main
+        namespace: openshift-monitoring
+      type: Opaque
+      stringData:
+        alertmanager.yaml: "{{ lookup('ansible.builtin.template', 'alertmanager.yaml.j2') }}"
+
+# Alerts that are expected in this setup are silenced: the console hides
+# silenced alerts, and nothing is sent. Silences live in Alertmanager
+# (no persistent storage): every deploy recreates missing ones.
+- name: Read the silences
+  kubernetes.core.k8s_exec:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    namespace: openshift-monitoring
+    pod: alertmanager-main-0
+    container: alertmanager
+    command: amtool silence query --alertmanager.url=http://localhost:9093 --output=json
+  register: monitoring_silences
+  changed_when: false
+
+- name: Silence the expected alerts
+  kubernetes.core.k8s_exec:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    namespace: openshift-monitoring
+    pod: alertmanager-main-0
+    container: alertmanager
+    command: >-
+      amtool silence add --alertmanager.url=http://localhost:9093
+      --author=okd --duration={{ monitoring_silence_duration }}
+      --comment={{ (monitoring_silence_marker ~ ' ' ~ item.key ~ ': ' ~ item.value.why) | quote }}
+      {{ item.value.matchers | map('quote') | join(' ') }}
+  loop: "{{ monitoring_expected_alerts | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: >-
+    monitoring_silences.stdout | from_json
+    | selectattr('comment', 'equalto', monitoring_silence_marker ~ ' ' ~ item.key ~ ': ' ~ item.value.why)
+    | list | length == 0

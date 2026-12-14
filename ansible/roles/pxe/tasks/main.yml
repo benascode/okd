@@ -1,0 +1,58 @@
+---
+- name: Read the SCOS boot images of this OKD release
+  ansible.builtin.command:
+    cmd: openshift-install coreos print-stream-json
+  register: pxe_stream
+  changed_when: false
+
+- name: Select the PXE artifacts
+  ansible.builtin.set_fact:
+    pxe_artifacts: "{{ (pxe_stream.stdout | from_json).architectures.x86_64.artifacts.metal.formats.pxe }}"
+
+- name: Download kernel, initramfs and root file system (checksums from the stream)
+  ansible.builtin.get_url:
+    url: "{{ pxe_artifacts[item].location }}"
+    dest: "{{ web_root }}/pxe/{{ item }}"
+    checksum: "sha256:{{ pxe_artifacts[item].sha256 }}"
+    owner: root
+    group: www-data
+    mode: "0640"
+  loop: [kernel, initramfs, rootfs]
+
+- name: Write the iPXE entry script
+  ansible.builtin.copy:
+    dest: "{{ web_root }}/pxe/boot.ipxe"
+    content: |
+      #!ipxe
+      chain http://{{ helper_address }}:{{ web_port }}/pxe/${net0/mac:hexhyp}.ipxe
+    owner: root
+    group: www-data
+    mode: "0640"
+
+# A missing file means no node joined yet; any other read error stops the
+# run (it must never reinstall an enrolled node).
+- name: Check for enrolled nodes
+  ansible.builtin.stat:
+    path: "{{ okd_install_dir }}/enrolled-nodes"
+  register: pxe_enrolled_stat
+
+- name: Read the enrolled nodes
+  ansible.builtin.slurp:
+    src: "{{ okd_install_dir }}/enrolled-nodes"
+  register: pxe_enrolled_file
+  when: pxe_enrolled_stat.stat.exists
+
+- name: Nodes that already joined the cluster
+  ansible.builtin.set_fact:
+    pxe_enrolled: "{{ (pxe_enrolled_file.content | b64decode).split() if pxe_enrolled_stat.stat.exists else [] }}"
+
+- name: Write one iPXE script per node (installs SCOS with its role)
+  ansible.builtin.template:
+    src: node.ipxe.j2
+    dest: "{{ web_root }}/pxe/{{ item.mac | replace(':', '-') }}.ipxe"
+    owner: root
+    group: www-data
+    mode: "0640"
+  loop: "{{ cluster_nodes }}"
+  loop_control:
+    label: "{{ item.name }}"

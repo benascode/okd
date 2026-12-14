@@ -1,0 +1,238 @@
+---
+# Authentik (login provider of OKD) with Docker Compose from the Debian
+# packages, images pinned by digest; nginx terminates TLS with a
+# certificate of the internal CA.
+- name: Install Docker, Compose, nginx
+  ansible.builtin.apt:
+    # docker-cli is only recommended by docker.io (no recommends here).
+    name: [docker.io, docker-cli, docker-compose, nginx-light, python3-cryptography]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    install_recommends: false
+
+- name: Enable Docker
+  ansible.builtin.systemd_service:
+    name: docker
+    enabled: true
+    state: started
+
+# Owners: root (nginx), 70 (postgres in the Alpine image), 1000
+# (authentik in its image) - each reads only its own key. The worker
+# reads the blueprints (group 1000), root writes them.
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ authentik_dir }}/{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group | default(item.owner) }}"
+    mode: "{{ item.mode | default('0700') }}"
+  loop:
+    - { path: "", owner: root, mode: "0711" }
+    - { path: blueprints, owner: root, group: "1000", mode: "0750" }
+    - { path: tls, owner: root }
+    - { path: tls-db, owner: "70" }
+    - { path: tls-app, owner: "1000" }
+  loop_control:
+    label: "{{ item.path or authentik_dir }}"
+
+- name: CA certificate from the helper
+  ansible.builtin.copy:
+    dest: "{{ authentik_dir }}/{{ item }}/ca.crt"
+    content: "{{ hostvars['okd-helper'].pki_ca_pem }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [tls, tls-db, tls-app]
+  notify: Reload nginx
+
+# Read just now (not at the start of the run), and never older than the
+# list in place: "okdctl auth revoke" may have published a newer one.
+- name: Read the revocation list on the helper
+  ansible.builtin.slurp:
+    src: "{{ pki_dir }}/crl.pem"
+  delegate_to: okd-helper
+  register: authentik_crl_new
+
+- name: Check the revocation list in place
+  ansible.builtin.stat:
+    path: "{{ authentik_dir }}/tls/crl.pem"
+  register: authentik_crl_file
+
+- name: Read the revocation list in place
+  community.crypto.x509_crl_info:
+    path: "{{ authentik_dir }}/tls/crl.pem"
+    list_revoked_certificates: false
+  register: authentik_crl_cur
+  when: authentik_crl_file.stat.exists
+
+- name: Read the new revocation list
+  community.crypto.x509_crl_info:
+    content: "{{ authentik_crl_new.content | b64decode }}"
+    list_revoked_certificates: false
+  register: authentik_crl_info
+
+- name: Revocation list from the helper
+  ansible.builtin.copy:
+    dest: "{{ authentik_dir }}/{{ item }}/crl.pem"
+    content: "{{ authentik_crl_new.content | b64decode }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [tls, tls-db, tls-app]
+  when: >-
+    not authentik_crl_file.stat.exists
+    or (authentik_crl_info.crl_number | default(0) | int) >= (authentik_crl_cur.crl_number | default(0) | int)
+  notify: Reload nginx
+
+# mTLS everywhere a client can show a certificate: browser -> nginx,
+# Authentik -> PostgreSQL. nginx -> Authentik verifies the server.
+- name: Certificates of this host
+  ansible.builtin.include_role:
+    name: pki
+    tasks_from: sign
+  vars:
+    pki_cert_dir: "{{ authentik_dir }}/{{ item.dir }}"
+    pki_cert_name: "{{ item.name }}"
+    pki_cert_kind: "{{ item.kind }}"
+    pki_cert_dns: "{{ item.dns | default([]) }}"
+    pki_cert_cn: "{{ item.cn | default(item.dns[0]) }}"
+    pki_cert_owner: "{{ item.owner }}"
+  loop:
+    - { dir: tls, name: nginx, kind: server, dns: ["{{ authentik_host }}"], owner: root }
+    - { dir: tls-app, name: web, kind: server, dns: ["{{ authentik_host }}"], owner: "1000" }
+    - { dir: tls-app, name: db-client, kind: service, cn: authentik, owner: "1000" }
+    - { dir: tls-db, name: server, kind: server, dns: [postgresql], owner: "70" }
+  loop_control:
+    label: "{{ item.dir }}/{{ item.name }}"
+
+- name: Use the new certificates
+  ansible.builtin.debug:
+    msg: "new: {{ pki_changed | join(', ') }}"
+  changed_when: true
+  when: pki_changed | default([]) | length > 0
+  notify: certificate changed
+
+# Created once: the secrets of this installation stay on this host.
+- name: Generate the secrets
+  ansible.builtin.copy:
+    dest: "{{ authentik_dir }}/.env"
+    content: |
+      PG_PASS={{ lookup('ansible.builtin.password', '/dev/null', length=40, chars=['ascii_letters', 'digits']) }}
+      AUTHENTIK_SECRET_KEY={{ lookup('ansible.builtin.password', '/dev/null', length=60, chars=['ascii_letters', 'digits']) }}
+      AUTHENTIK_BOOTSTRAP_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}
+      OKD_CLIENT_SECRET={{ lookup('ansible.builtin.password', '/dev/null', length=64, chars=['ascii_letters', 'digits']) }}
+    force: false
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+# Every run: the administrator follows the deploy environment.
+- name: Administrator for the blueprint
+  ansible.builtin.copy:
+    dest: "{{ authentik_dir }}/admin.env"
+    content: |
+      OKD_ADMIN_PASSWORD={{ okd_admin_password }}
+      OKD_ADMIN_EMAIL={{ okd_admin_email }}
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Compose file
+  ansible.builtin.template:
+    src: compose.yml.j2
+    dest: "{{ authentik_dir }}/compose.yml"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Blueprint (OKD application, admin group)
+  ansible.builtin.template:
+    src: okd-blueprint.yaml.j2
+    dest: "{{ authentik_dir }}/blueprints/okd.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: PostgreSQL client authentication (certificates only)
+  ansible.builtin.copy:
+    dest: "{{ authentik_dir }}/tls-db/pg_hba.conf"
+    content: |
+      # Managed by Ansible (okd) - changes are overwritten.
+      # Inside the database container only (initialisation, health check).
+      local all all trust
+      # Over the network: TLS and a service certificate of the role
+      # (CN=authentik, OU=okd-service: a person's certificate never fits).
+      hostssl authentik authentik all cert clientname=DN map=service
+    owner: "70"
+    group: "70"
+    mode: "0600"
+  notify: certificate changed
+
+- name: PostgreSQL certificate name map
+  ansible.builtin.copy:
+    dest: "{{ authentik_dir }}/tls-db/pg_ident.conf"
+    content: |
+      # Managed by Ansible (okd) - changes are overwritten.
+      service "/^CN=authentik,OU=okd-service$" authentik
+    owner: "70"
+    group: "70"
+    mode: "0600"
+  notify: certificate changed
+
+- name: Let's Encrypt for {{ authentik_host }}
+  ansible.builtin.include_tasks: acme.yml
+  when: acme_enabled | bool
+
+- name: Configure nginx in front of Authentik
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/sites-available/authentik
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Enable the site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/authentik
+    dest: /etc/nginx/sites-enabled/authentik
+    state: link
+  notify: Reload nginx
+
+- name: Disable the default site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: Enable nginx
+  ansible.builtin.systemd_service:
+    name: nginx
+    enabled: true
+    state: started
+
+- name: Start Authentik
+  community.docker.docker_compose_v2:
+    project_src: "{{ authentik_dir }}"
+    state: present
+    pull: missing
+    remove_orphans: true
+    wait: true
+    wait_timeout: 600
+
+- name: Apply pending restarts (configuration, certificates)
+  ansible.builtin.meta: flush_handlers
+
+# Readiness only (no data): nginx verifies the certificate on every
+# connection.
+- name: Wait until Authentik is ready
+  ansible.builtin.uri:
+    url: https://127.0.0.1:9443/-/health/ready/
+    validate_certs: false
+  register: authentik_ready
+  until: authentik_ready.status == 200
+  retries: 30
+  delay: 10

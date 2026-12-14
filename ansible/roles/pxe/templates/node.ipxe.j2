@@ -1,0 +1,19 @@
+#!ipxe
+# {{ item.name }} ({{ item.role }})
+{% if item.name in pxe_enrolled %}
+# Enrolled: never reinstall (the VM boots from its disk first; remove the
+# name from {{ okd_install_dir }}/enrolled-nodes to reinstall the node).
+echo {{ item.name }} is enrolled: no reinstall over the network
+exit 1
+{% else %}
+{% set base = 'http://' ~ helper_address ~ ':' ~ web_port %}
+{% if sno %}
+# Single node: the live system bootstraps and installs itself to /dev/vda.
+kernel {{ base }}/pxe/kernel initrd=initramfs coreos.live.rootfs_url={{ base }}/pxe/rootfs ignition.firstboot ignition.platform.id=metal ignition.config.url={{ base }}/ignition/bootstrap-in-place-for-live-iso.ign ip=dhcp console=tty0 console=ttyS0,115200n8
+{% else %}
+{% set ign = {'bootstrap': 'bootstrap', 'control-plane': 'master', 'worker': 'worker'}[item.role] %}
+kernel {{ base }}/pxe/kernel initrd=initramfs coreos.live.rootfs_url={{ base }}/pxe/rootfs coreos.inst.install_dev=/dev/vda coreos.inst.ignition_url={{ base }}/ignition/{{ ign }}.ign ip=dhcp console=tty0 console=ttyS0,115200n8
+{% endif %}
+initrd --name initramfs {{ base }}/pxe/initramfs
+boot
+{% endif %}

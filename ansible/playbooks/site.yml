@@ -1,0 +1,55 @@
+---
+# Configures the helper and Authentik: routing, DNS/DHCP, PXE, Ignition, load balancer.
+# Idempotent; run after every OpenTofu apply (node list, MAC addresses).
+- name: Helper node
+  hosts: helper
+  gather_facts: false
+  pre_tasks:
+    - name: Wait for the helper
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Gather facts
+      ansible.builtin.setup:
+  roles:
+    - guest_base
+    - helper_base
+    - pki
+    - dnsmasq
+    - webserver
+    - okd_install
+    - pxe
+    - haproxy
+  post_tasks:
+    - name: Check the installation markers
+      ansible.builtin.stat:
+        path: "{{ okd_install_dir }}/{{ item }}"
+      loop: [.installed, .bootstrap-complete]
+      register: okd_markers
+
+    # Read by okdctl ci deploy: installed, bootstrapped or new.
+    - name: Report the installation state
+      ansible.builtin.copy:
+        dest: "{{ lookup('ansible.builtin.env', 'OKD_STATE_FILE') | default(playbook_dir ~ '/../.okd-state', true) }}"
+        content: >-
+          {{ 'installed' if okd_markers.results[0].stat.exists else
+             'bootstrapped' if okd_markers.results[1].stat.exists else 'new' }}
+        mode: "0600"
+      delegate_to: localhost
+      # A report for okdctl, no change of the cluster.
+      changed_when: false
+
+# Login provider: runs behind the helper (gateway, DNS, CA).
+- name: Authentik
+  hosts: authentik
+  gather_facts: false
+  pre_tasks:
+    - name: Wait for the container
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Gather facts
+      ansible.builtin.setup:
+  roles:
+    - guest_base
+    - authentik

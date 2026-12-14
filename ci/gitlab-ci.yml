@@ -1,0 +1,110 @@
+---
+################################################################################
+# GitLab CI/CD (fallback to GitHub Actions)
+# Same jobs, tools and variable names as .github/workflows/: lint and
+# tests, then "okdctl ci deploy" (plan on main, apply and destroy manual).
+# Deploy jobs run on the self-hosted shell runner (tag okd-runner, Go
+# preinstalled) created by "okdctl pve bootstrap --ci gitlab"; mark it
+# "protected" so only protected branches reach it. Validate jobs need a
+# separate runner with tag okd-validate (Go and Python installed) without
+# access to Proxmox. CI/CD variables: masked, protected, environment scope
+# "okd". GitLab reads this file from ci/gitlab-ci.yml: set it under
+# Settings -> CI/CD -> General pipelines -> CI/CD configuration file.
+################################################################################
+
+variables:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TOOLS_DIR: ${CI_BUILDS_DIR}/.okd-tools
+  TOOLS_ARGS: "" # validate jobs add --dev (lint tools)
+  TF_PLUGIN_CACHE_DIR: ${CI_BUILDS_DIR}/.tofu-plugin-cache
+  # State backend on the runner: Unix socket, peer authentication.
+  PG_CONN_STR: postgres:///tofu_state?host=/var/run/postgresql&sslmode=disable
+  # Static build: Ansible copies it to the helper.
+  OKDCTL: ${CI_PROJECT_DIR}/.okdctl
+  YAMLLINT_CONFIG_FILE: ${CI_PROJECT_DIR}/lint/yamllint.yml
+  # CI/CD variables (masked): STATE_PASSPHRASE, PVE_NODES,
+  # ADMIN_ALLOWED_SOURCES, ADMIN_SSH_KEYS, BASE_DOMAIN, OKD_ADMIN_USER,
+  # OKD_ADMIN_PASSWORD; optional PVE_CLUSTER_NAME, CLUSTER_NAME,
+  # OKD_TOPOLOGY, OKD_WORKERS, OKD_PUBLIC_ACCESS, OKD_ETCD_SPEED,
+  # OKD_NETWORK, OKD_UPLINK_NETWORK, OKD_FABRIC_NETWORK, VM_STORAGE,
+  # LXC_TEMPLATE, OKD_ADMIN_EMAIL, OKD_REMOVE_KUBEADMIN,
+  # CLOUDFLARE_API_TOKEN. No Proxmox token: okdctl creates one per run
+  # and deletes it.
+  TF_VAR_state_passphrase: ${STATE_PASSPHRASE}
+  ANSIBLE_FORCE_COLOR: "true"
+
+default:
+  tags: [okd-runner]
+  before_script:
+    - mkdir -p "$TF_PLUGIN_CACHE_DIR"
+    - CGO_ENABLED=0 go -C go build -trimpath -o "$OKDCTL" ./cmd/okdctl
+    # Separate assignment so a failing installer fails the job.
+    - TOOLS_PATH="$("$OKDCTL" tools install --dir "$TOOLS_DIR" $TOOLS_ARGS)"
+    - export PATH="$(printf '%s' "$TOOLS_PATH" | tr '\n' ':'):$PATH"
+    - export TF_VAR_ansible_ssh_key_file="$HOME/.ssh/ansible_id_ed25519"
+    # Proxmox over SSH (pvesh) with the pipeline key.
+    - export OKDCTL_ARGS="--transport ssh --ssh-key $HOME/.ssh/ansible_id_ed25519"
+
+stages:
+  - validate
+  - deploy
+
+# --- validate ----------------------------------------------------------------
+validate:lint:
+  stage: validate
+  tags: [okd-validate] # never the deploy runner
+  variables:
+    TOOLS_ARGS: --dev
+  script:
+    - (cd go && golangci-lint run ./...)
+    - yamllint -s .
+    - tofu fmt -check -recursive tofu
+    - tofu -chdir=tofu init -backend=false -lockfile=readonly
+    - tofu -chdir=tofu validate
+    - (cd tofu && tflint --init && tflint -f compact)
+    - (cd ansible && ansible-galaxy collection install -r requirements.yml -p .collections && ansible-lint)
+    - (cd ansible && ansible-playbook --syntax-check -i localhost, playbooks/*.yml)
+
+validate:test:
+  stage: validate
+  tags: [okd-validate] # never the deploy runner
+  variables:
+    TOOLS_ARGS: --dev
+  script:
+    - go -C go test ./...
+    - tofu -chdir=tofu init -backend=false -lockfile=readonly
+    - tofu -chdir=tofu test
+
+# --- deploy (main only) -------------------------------------------------------
+.deploy:
+  stage: deploy
+  resource_group: okd
+  timeout: 4h
+  environment:
+    name: okd
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  after_script:
+    - rm -f "$OKDCTL"
+
+deploy:plan:
+  extends: .deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - '"$OKDCTL" $OKDCTL_ARGS ci deploy plan'
+
+deploy:apply:
+  extends: .deploy
+  script:
+    - '"$OKDCTL" $OKDCTL_ARGS ci deploy apply'
+
+deploy:destroy:
+  extends: .deploy
+  environment:
+    name: okd
+    action: stop
+  script:
+    - '"$OKDCTL" $OKDCTL_ARGS ci deploy destroy'

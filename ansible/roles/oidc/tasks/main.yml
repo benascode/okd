@@ -1,0 +1,155 @@
+---
+# OKD log-in through Authentik (OpenID Connect). The OAuth server trusts
+# Authentik's certificate through the internal CA only - plus the roots
+# of Let's Encrypt when Authentik has a certificate from there.
+- name: Read the client secret on the Authentik host
+  ansible.builtin.slurp:
+    src: "{{ authentik_dir }}/.env"
+  delegate_to: okd-auth
+  register: oidc_env
+  no_log: true
+
+- name: Read the CA certificates
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  register: oidc_ca
+  loop: "{{ [pki_dir ~ '/ca.crt'] + (acme_roots if acme_enabled | bool else []) }}"
+
+- name: Store the client secret and the CA
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      - apiVersion: v1
+        kind: Secret
+        type: Opaque
+        metadata:
+          name: authentik-client-secret
+          namespace: openshift-config
+        stringData:
+          clientSecret: >-
+            {{ (oidc_env.content | b64decode).splitlines()
+               | select('match', '^OKD_CLIENT_SECRET=') | first | regex_replace('^OKD_CLIENT_SECRET=', '') }}
+      - apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: okd-internal-ca
+          namespace: openshift-config
+        data:
+          ca.crt: "{{ oidc_ca.results | map(attribute='content') | map('b64decode') | join('\n') }}"
+  register: oidc_objects
+  no_log: true
+
+- name: Read the OAuth configuration
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: config.openshift.io/v1
+    kind: OAuth
+    name: cluster
+  register: oidc_oauth
+
+# Other identity providers stay; only this entry is replaced.
+- name: Add or update the identity provider {{ okd_idp_name }}
+  register: oidc_idp
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    api_version: config.openshift.io/v1
+    kind: OAuth
+    name: cluster
+    definition:
+      metadata:
+        resourceVersion: "{{ (oidc_oauth.resources | first).metadata.resourceVersion }}"
+      spec:
+        identityProviders: "{{ oidc_others + [oidc_provider] }}" # noqa: jinja[invalid] (lists at run time)
+  vars:
+    oidc_others: "{{ (oidc_oauth.resources | first).spec.identityProviders | default([]) | rejectattr('name', 'equalto', okd_idp_name) | list }}"
+    oidc_provider:
+      name: "{{ okd_idp_name }}"
+      mappingMethod: claim
+      type: OpenID
+      openID:
+        clientID: "{{ okd_oauth_client_id }}"
+        clientSecret:
+          name: authentik-client-secret
+        ca:
+          name: okd-internal-ca
+        issuer: "{{ authentik_issuer }}"
+        extraScopes: [email, profile]
+        claims:
+          preferredUsername: [preferred_username]
+          name: [name]
+          email: [email]
+          groups: [groups]
+
+- name: Make the admin group cluster administrators
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: authentik-cluster-admins
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: cluster-admin
+      subjects:
+        - kind: Group
+          apiGroup: rbac.authorization.k8s.io
+          name: "{{ okd_admin_group }}"
+
+- name: Wait until the OAuth server runs the new configuration
+  # Gives the operator time to notice the change first.
+  ansible.builtin.pause:
+    seconds: 30
+  when: oidc_objects is changed or oidc_idp is changed
+
+- name: Check the authentication operator
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: config.openshift.io/v1
+    kind: ClusterOperator
+    name: authentication
+  register: oidc_operator
+  vars:
+    oidc_conditions: >-
+      {{ (oidc_operator.resources | first).status.conditions | default([])
+         | items2dict(key_name='type', value_name='status') }}
+  until: >-
+    oidc_conditions.Available | default('') == 'True'
+    and oidc_conditions.Progressing | default('') == 'False'
+    and oidc_conditions.Degraded | default('') == 'False'
+  retries: 60
+  delay: 20
+
+# Only when okd_remove_kubeadmin is set, and only once okd_admin_user
+# logged in through Authentik (OKD knows the user then): kubeadmin is
+# never removed before another administrator works.
+- name: Check that the administrator logged in through Authentik
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: user.openshift.io/v1
+    kind: User
+    name: "{{ okd_admin_user }}"
+  register: oidc_admin
+  when: okd_remove_kubeadmin | bool
+
+- name: Refuse to remove kubeadmin before that
+  ansible.builtin.assert:
+    that: oidc_admin.resources | length > 0
+    fail_msg: >-
+      OKD_REMOVE_KUBEADMIN is set, but {{ okd_admin_user }} never logged in to OKD
+      through {{ okd_idp_name }}: log in once, then deploy again.
+  when: okd_remove_kubeadmin | bool
+
+- name: Remove the kubeadmin user (installer password)
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: absent
+    api_version: v1
+    kind: Secret
+    namespace: kube-system
+    name: kubeadmin
+  when: okd_remove_kubeadmin | bool

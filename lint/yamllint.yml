@@ -1,0 +1,31 @@
+---
+# yamllint configuration (workflows, CI config, Ansible).
+# Not found automatically here: set YAMLLINT_CONFIG_FILE to this file.
+extends: default
+
+ignore: |
+  .tools/
+  .ansible/
+  ansible/.collections/
+  .collections/
+  ansible/inventory/hosts.yml
+  inventory/hosts.yml
+  tofu/.terraform/
+
+rules:
+  # Settings ansible-lint expects (otherwise its fix mode is disabled).
+  comments-indentation: disable
+  braces:
+    max-spaces-inside: 1
+  # Long Jinja expressions and URLs do not wrap sensibly.
+  line-length: disable
+  # GitHub's "on:" key is not a boolean.
+  truthy:
+    check-keys: false
+  # Allow the usual "uses: action@<sha> # vX.Y.Z" pin comment.
+  comments:
+    min-spaces-from-content: 1
+  # Stricter than the default: an unquoted mode like 0644 is an error.
+  octal-values:
+    forbid-implicit-octal: true
+    forbid-explicit-octal: true

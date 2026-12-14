@@ -1,0 +1,105 @@
+---
+# Plans, applies or destroys the OKD cluster on the self-hosted runner in
+# the uplink network (GitHub-hosted runners cannot reach Proxmox). apply
+# forms and hardens the Proxmox cluster, installs OKD on a new cluster and
+# the add-ons ("okdctl ci deploy").
+# State: PostgreSQL on the runner container (okdctl pve bootstrap),
+# encrypted by OpenTofu with STATE_PASSPHRASE.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Action
+        type: choice
+        required: true
+        options: [plan, apply, destroy]
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time against the cluster; never cancel a running apply.
+  group: deploy-okd
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # The self-hosted runner only ever runs main (the environment allows
+    # only main as well).
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, okd-runner]
+    environment: okd
+    # A new cluster: bootstrap and installation take about an hour.
+    timeout-minutes: 240
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      # State backend on the runner: Unix socket, peer authentication.
+      PG_CONN_STR: postgres:///tofu_state?host=/var/run/postgresql&sslmode=disable
+      TF_VAR_state_passphrase: ${{ secrets.STATE_PASSPHRASE }}
+      # No Proxmox token secret: okdctl creates a token per run (root SSH
+      # with the pipeline key, restricted to the runner) and deletes it.
+      # Identifying values only as secrets: the runner prints the job
+      # environment of every step, and only secrets are masked there.
+      PVE_NODES: ${{ secrets.PVE_NODES }}
+      ADMIN_ALLOWED_SOURCES: ${{ secrets.ADMIN_ALLOWED_SOURCES }}
+      BASE_DOMAIN: ${{ secrets.BASE_DOMAIN }}
+      # Configuration: variables or secrets.
+      ADMIN_SSH_KEYS: ${{ vars.ADMIN_SSH_KEYS || secrets.ADMIN_SSH_KEYS }}
+      PVE_CLUSTER_NAME: ${{ vars.PVE_CLUSTER_NAME || secrets.PVE_CLUSTER_NAME }}
+      CLUSTER_NAME: ${{ vars.CLUSTER_NAME || secrets.CLUSTER_NAME }}
+      OKD_TOPOLOGY: ${{ vars.OKD_TOPOLOGY || secrets.OKD_TOPOLOGY }}
+      OKD_WORKERS: ${{ vars.OKD_WORKERS || secrets.OKD_WORKERS }}
+      OKD_PUBLIC_ACCESS: ${{ vars.OKD_PUBLIC_ACCESS || secrets.OKD_PUBLIC_ACCESS }}
+      OKD_ETCD_SPEED: ${{ vars.OKD_ETCD_SPEED || secrets.OKD_ETCD_SPEED }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      OKD_ADMIN_USER: ${{ secrets.OKD_ADMIN_USER }}
+      OKD_ADMIN_PASSWORD: ${{ secrets.OKD_ADMIN_PASSWORD }}
+      OKD_ADMIN_EMAIL: ${{ secrets.OKD_ADMIN_EMAIL }}
+      OKD_REMOVE_KUBEADMIN: ${{ vars.OKD_REMOVE_KUBEADMIN || secrets.OKD_REMOVE_KUBEADMIN }}
+      OKD_NETWORK: ${{ vars.OKD_NETWORK || secrets.OKD_NETWORK }}
+      OKD_UPLINK_NETWORK: ${{ vars.OKD_UPLINK_NETWORK || secrets.OKD_UPLINK_NETWORK }}
+      OKD_FABRIC_NETWORK: ${{ vars.OKD_FABRIC_NETWORK || secrets.OKD_FABRIC_NETWORK }}
+      LXC_TEMPLATE: ${{ vars.LXC_TEMPLATE || secrets.LXC_TEMPLATE }}
+      VM_STORAGE: ${{ vars.VM_STORAGE || secrets.VM_STORAGE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          # The self-hosted runner keeps ~/go between runs; restoring the
+          # Actions cache over the read-only module files only fails.
+          cache: false
+      - name: Build okdctl
+        # Static: Ansible copies it to the helper.
+        env:
+          CGO_ENABLED: "0"
+        run: go -C go build -trimpath -o "$RUNNER_TEMP/okdctl" ./cmd/okdctl
+      # The logs are public: node addresses, admin networks and the domain
+      # are masked in the output of the later steps.
+      - name: Mask configuration values
+        run: '"$RUNNER_TEMP/okdctl" ci mask'
+      - name: Install pinned tools
+        # Cached in the runner user's home - checkout cleans the workspace.
+        run: '"$RUNNER_TEMP/okdctl" tools install --dir "$HOME/.cache/okd-tools" >> "$GITHUB_PATH"'
+      - name: Prepare run environment
+        run: |
+          mkdir -p "$HOME/.cache/tofu-plugins"
+          {
+            echo "TF_PLUGIN_CACHE_DIR=$HOME/.cache/tofu-plugins"
+            echo "TF_VAR_ansible_ssh_key_file=$HOME/.ssh/ansible_id_ed25519"
+            echo "OKDCTL=$RUNNER_TEMP/okdctl"
+          } >> "$GITHUB_ENV"
+      - name: Deploy
+        env:
+          ACTION: ${{ inputs.action }}
+        # Proxmox over SSH (pvesh) with the pipeline key; host keys were
+        # recorded by "okdctl pve trust".
+        run: '"$OKDCTL" --transport ssh --ssh-key "$HOME/.ssh/ansible_id_ed25519" ci deploy "$ACTION"'
+      - name: Remove the binary
+        if: always()
+        run: rm -f "$RUNNER_TEMP/okdctl"

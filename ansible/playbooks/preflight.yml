@@ -1,0 +1,30 @@
+---
+# Read-only check before a deploy changes anything (okdctl ci deploy runs
+# it with the inventory of the last run and the new values): an installed
+# cluster keeps its topology, name, domain and networks.
+- name: Preflight
+  hosts: helper
+  gather_facts: false
+  tasks:
+    - name: Check whether a cluster is installed
+      ansible.builtin.stat:
+        path: "{{ okd_install_dir }}/metadata.json"
+      register: preflight_metadata
+
+    - name: Read the identity of the installation
+      ansible.builtin.slurp:
+        src: "{{ okd_install_dir }}/identity.json"
+      register: preflight_identity
+      when: preflight_metadata.stat.exists
+
+    - name: Refuse a change of the identity
+      ansible.builtin.assert:
+        that: (preflight_identity.content | b64decode | from_json) == okd_identity
+        # Names only: values (domain) would show in public CI logs.
+        fail_msg: >-
+          Changed against the installation:
+          {% for k, v in okd_identity.items() if preflight_installed.get(k) != v %}{{ k }} {% endfor %}
+          - run the deploy with destroy first.
+      vars:
+        preflight_installed: "{{ preflight_identity.content | b64decode | from_json }}"
+      when: preflight_metadata.stat.exists

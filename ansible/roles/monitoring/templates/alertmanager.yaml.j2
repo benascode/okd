@@ -1,0 +1,29 @@
+# {{ ansible_managed }}
+# The defaults of OKD. Add notification receivers here (alerts expected
+# in this setup are silenced, see tasks/main.yml).
+global:
+  http_config:
+    proxy_from_environment: true
+inhibit_rules:
+  # A more severe alert hides the lesser ones.
+  - equal: [namespace, alertname]
+    source_matchers: [severity = critical]
+    target_matchers: [severity =~ warning|info]
+  - equal: [namespace, alertname]
+    source_matchers: [severity = warning]
+    target_matchers: [severity = info]
+receivers:
+  - name: Default
+  - name: Watchdog
+  - name: Critical
+route:
+  group_by: [namespace]
+  group_interval: 5m
+  group_wait: 30s
+  receiver: Default
+  repeat_interval: 12h
+  routes:
+    - matchers: [alertname = Watchdog]
+      receiver: Watchdog
+    - matchers: [severity = critical]
+      receiver: Critical

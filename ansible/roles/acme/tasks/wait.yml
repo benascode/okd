@@ -1,0 +1,22 @@
+---
+- name: Wait for the certificates
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: cert-manager.io/v1
+    kind: Certificate
+    name: "{{ item.name }}"
+    namespace: "{{ item.namespace }}"
+  register: acme_cert
+  vars:
+    acme_conditions: "{{ (acme_cert.resources | first | default({})).status.conditions | default([]) }}"
+  until: >-
+    acme_conditions | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list | length > 0
+  # Still failed after the wait: the rescue triggers it once more.
+  failed_when: >-
+    acme_cert is failed
+    or acme_conditions | selectattr('type', 'equalto', 'Issuing') | selectattr('reason', 'equalto', 'Failed') | list | length > 0
+  retries: 60
+  delay: 10
+  loop: "{{ acme_certificates }}"
+  loop_control:
+    label: "{{ item.name }}"

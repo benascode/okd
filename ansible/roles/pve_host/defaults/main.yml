@@ -1,0 +1,25 @@
+---
+# Replace the enterprise repositories by pve-no-subscription (set false
+# with a subscription).
+pve_host_no_subscription: true
+# Never banned by fail2ban (okdctl writes admin networks, nodes, runner).
+pve_host_trusted: []
+pve_host_sysctl:
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.all.secure_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.default.send_redirects: 0
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv4.conf.default.accept_source_route: 0
+  net.ipv6.conf.all.accept_redirects: 0
+  net.ipv6.conf.default.accept_redirects: 0
+  net.ipv4.tcp_syncookies: 1
+  kernel.dmesg_restrict: 1
+# Public access (okdctl writes these from OKD_PUBLIC_ACCESS): node 1
+# forwards these ports from the admin networks (IPv4) to the helper.
+pve_host_public_access: false
+pve_host_public_node: ""
+pve_host_public_target: ""
+pve_host_admin_sources: []
+pve_host_public_ports: [443, 6443]

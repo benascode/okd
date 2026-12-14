@@ -1,0 +1,25 @@
+---
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nolintlint
+    - revive
+    - unconvert
+    - usestdlibvars
+  settings:
+    gosec:
+      excludes:
+        - G204 # commands with pinned or shell-quoted arguments are the purpose of this tool
+        - G304 # reads files the operator passes in (config, keys)
+        - G402 # Proxmox uses a self-signed certificate; pinning is optional (--fingerprint)
+  exclusions:
+    presets:
+      - std-error-handling
+formatters:
+  enable:
+    - gofmt
+    - goimports

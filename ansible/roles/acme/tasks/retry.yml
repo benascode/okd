@@ -1,0 +1,36 @@
+---
+- name: Read the certificates
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: cert-manager.io/v1
+    kind: Certificate
+    name: "{{ item.name }}"
+    namespace: "{{ item.namespace }}"
+  register: acme_state
+  loop: "{{ acme_certificates }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Trigger a new issuance for failed ones
+  ansible.builtin.command:
+    argv:
+      - oc
+      - --kubeconfig={{ okd_kubeconfig }}
+      - -n
+      - "{{ item.item.namespace }}"
+      - patch
+      - certificate
+      - "{{ item.item.name }}"
+      - --subresource=status
+      - --type=merge
+      - -p
+      - >-
+        {{ {'status': {'conditions': [{'type': 'Issuing', 'status': 'True', 'reason': 'ManuallyTriggered',
+            'message': 'Retry after a failed issuance', 'lastTransitionTime': now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ')}]}} | to_json }}
+  loop: "{{ acme_state.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: >-
+    (item.resources | first | default({})).status.conditions | default([])
+    | selectattr('type', 'equalto', 'Issuing') | selectattr('reason', 'equalto', 'Failed') | list | length > 0
+  changed_when: true

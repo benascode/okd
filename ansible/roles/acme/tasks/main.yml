@@ -1,0 +1,166 @@
+---
+# Let's Encrypt certificates, renewed by cert-manager (DNS-01 at
+# Cloudflare: no inbound port needed):
+# - *.apps (console, login, apps) as the default certificate of the ingress;
+# - api.<cluster_domain> as a named certificate of the API server
+#   (api-int, used by the nodes and the automation, keeps OKD's own).
+# Without a token both return to OKD's own certificates.
+- name: Let's Encrypt for the ingress
+  when: acme_cloudflare_token | length > 0
+  block:
+    - name: Deploy cert-manager {{ cert_manager_version }}
+      kubernetes.core.helm:
+        name: cert-manager
+        chart_ref: oci://quay.io/jetstack/charts/cert-manager
+        chart_version: "{{ cert_manager_version }}"
+        release_namespace: cert-manager
+        create_namespace: true
+        kubeconfig: "{{ okd_kubeconfig }}"
+        wait: true
+        timeout: 10m
+        values:
+          crds:
+            enabled: true
+            keep: true
+          dns01RecursiveNameservers: "{{ acme_dns_resolvers | join(',') }}"
+          dns01RecursiveNameserversOnly: true
+
+    - name: Store the Cloudflare token
+      kubernetes.core.k8s:
+        kubeconfig: "{{ okd_kubeconfig }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: cloudflare-api-token
+            namespace: cert-manager
+          type: Opaque
+          stringData:
+            api-token: "{{ acme_cloudflare_token }}"
+      no_log: true
+
+    - name: Create the issuer and the certificate
+      kubernetes.core.k8s:
+        kubeconfig: "{{ okd_kubeconfig }}"
+        state: present
+        definition:
+          - apiVersion: cert-manager.io/v1
+            kind: ClusterIssuer
+            metadata:
+              name: letsencrypt
+            spec:
+              acme:
+                server: "{{ acme_server }}"
+                privateKeySecretRef:
+                  name: letsencrypt-account
+                solvers:
+                  - dns01:
+                      cloudflare:
+                        apiTokenSecretRef:
+                          name: cloudflare-api-token
+                          key: api-token
+          - apiVersion: cert-manager.io/v1
+            kind: Certificate
+            metadata:
+              name: api
+              namespace: openshift-config
+            spec:
+              secretName: api-letsencrypt-tls
+              dnsNames: ["api.{{ cluster_domain }}"]
+              privateKey:
+                algorithm: ECDSA
+                size: 256
+                rotationPolicy: Always
+              issuerRef:
+                kind: ClusterIssuer
+                name: letsencrypt
+          - apiVersion: cert-manager.io/v1
+            kind: Certificate
+            metadata:
+              name: apps-wildcard
+              namespace: openshift-ingress
+            spec:
+              secretName: apps-wildcard-tls
+              dnsNames: ["*.apps.{{ cluster_domain }}"]
+              privateKey:
+                algorithm: ECDSA
+                size: 256
+                rotationPolicy: Always
+              issuerRef:
+                kind: ClusterIssuer
+                name: letsencrypt
+
+    # Let's Encrypt fails an order now and then (e.g. on finalisation);
+    # cert-manager would wait an hour before the next attempt. A failed
+    # issuance is retried at once (as "cmctl renew" does), once more if
+    # the wait ends in a failure again.
+    - name: Wait for the certificates
+      block:
+        - name: Retry failed issuances
+          ansible.builtin.include_tasks: retry.yml
+
+        - name: Wait until the certificates are issued
+          ansible.builtin.include_tasks: wait.yml
+      rescue:
+        - name: Retry failed issuances once more
+          ansible.builtin.include_tasks: retry.yml
+
+        - name: Wait again
+          ansible.builtin.include_tasks: wait.yml
+
+- name: Read the current certificate settings
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: "{{ item.api }}"
+    kind: "{{ item.kind }}"
+    name: "{{ item.name }}"
+    namespace: "{{ item.namespace | default(omit) }}"
+  register: acme_current
+  loop:
+    - { api: operator.openshift.io/v1, kind: IngressController, name: default, namespace: openshift-ingress-operator }
+    - { api: config.openshift.io/v1, kind: APIServer, name: cluster }
+  loop_control:
+    label: "{{ item.kind }}"
+
+# The ingress operator rolls the routers out with the new certificate;
+# without a token only our certificate is taken back (null in the merge
+# patch returns to OKD's own one).
+- name: Default certificate of the ingress
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    merge_type: merge
+    api_version: operator.openshift.io/v1
+    kind: IngressController
+    name: default
+    namespace: openshift-ingress-operator
+    definition:
+      spec:
+        defaultCertificate: "{{ {'name': 'apps-wildcard-tls'} if acme_cloudflare_token | length > 0 else None }}"
+  when: >-
+    acme_cloudflare_token | length > 0
+    or (acme_current.results[0].resources | first).spec.defaultCertificate.name | default('') == 'apps-wildcard-tls'
+
+# The API server rolls out member by member (no outage with ha). Other
+# named certificates are left alone.
+- name: Named certificate of the API server
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    merge_type: merge
+    api_version: config.openshift.io/v1
+    kind: APIServer
+    name: cluster
+    definition:
+      spec:
+        servingCerts:
+          namedCertificates: >-
+            {{ (acme_api_others + ([{'names': ['api.' ~ cluster_domain], 'servingCertificate': {'name': 'api-letsencrypt-tls'}}]
+                if acme_cloudflare_token | length > 0 else [])) }}
+  vars:
+    acme_api_named: "{{ (acme_current.results[1].resources | first).spec.servingCerts.namedCertificates | default([]) }}"
+    acme_api_others: "{{ acme_api_named | rejectattr('servingCertificate.name', 'equalto', 'api-letsencrypt-tls') | list }}"
+  when: >-
+    acme_cloudflare_token | length > 0
+    or acme_api_named | selectattr('servingCertificate.name', 'equalto', 'api-letsencrypt-tls') | list | length > 0

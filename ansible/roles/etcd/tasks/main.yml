@@ -1,0 +1,27 @@
+---
+# etcd timing for the hardware (okd_etcd_speed). A change rolls etcd out
+# member by member; every run waits until the operator settled (also
+# after a rollout an interrupted run left behind).
+- name: Set the etcd hardware speed
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    api_version: operator.openshift.io/v1
+    kind: Etcd
+    name: cluster
+    definition:
+      spec:
+        controlPlaneHardwareSpeed: "{{ okd_etcd_speed }}"
+
+- name: Wait until etcd rolled out
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: config.openshift.io/v1
+    kind: ClusterOperator
+    name: etcd
+  register: etcd_operator
+  until: >-
+    (etcd_operator.resources | first | default({})).status.conditions | default([])
+    | selectattr('type', 'equalto', 'Progressing') | selectattr('status', 'equalto', 'False') | list | length > 0
+  retries: 90
+  delay: 20

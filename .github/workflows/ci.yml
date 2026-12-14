@@ -1,0 +1,98 @@
+---
+# Lint and unit tests on every push to main and every pull request. They
+# need no access to the cluster, so they run on GitHub-hosted runners.
+# Deployment is the separate, manually triggered deploy.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # yamllint reads its configuration from lint/.
+  YAMLLINT_CONFIG_FILE: ${{ github.workspace }}/lint/yamllint.yml
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: ansible/requirements*.txt
+      - name: Install pinned tools
+        run: go -C go run ./cmd/okdctl tools install --dev >> "$GITHUB_PATH"
+      - name: golangci-lint
+        working-directory: go
+        run: golangci-lint run ./...
+      - name: yamllint
+        run: yamllint -s -f github .
+      - name: tofu fmt
+        run: tofu fmt -check -recursive tofu
+      - name: tofu validate
+        run: |
+          tofu -chdir=tofu init -backend=false -input=false -lockfile=readonly
+          tofu -chdir=tofu validate
+      - name: tflint
+        working-directory: tofu
+        env:
+          # Avoids GitHub API rate limits when downloading the ruleset.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init
+          tflint -f compact
+      - name: ansible-lint
+        working-directory: ansible
+        run: |
+          ansible-galaxy collection install -r requirements.yml -p .collections
+          ansible-lint
+      - name: ansible syntax check
+        working-directory: ansible
+        run: ansible-playbook --syntax-check -i localhost, playbooks/*.yml
+
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - name: go mod tidy
+        run: go -C go mod tidy -diff
+      - name: go test
+        run: go -C go test -race ./...
+      - name: go build (all release targets)
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go -C go build -trimpath -o /dev/null ./cmd/okdctl
+          done
+      - name: Install pinned tools
+        run: go -C go run ./cmd/okdctl tools install >> "$GITHUB_PATH"
+      - name: tofu test (mocked providers)
+        run: |
+          tofu -chdir=tofu init -backend=false -input=false -lockfile=readonly
+          tofu -chdir=tofu test

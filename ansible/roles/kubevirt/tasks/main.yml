@@ -1,0 +1,150 @@
+---
+- name: Create the namespace and operator group
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      - apiVersion: v1
+        kind: Namespace
+        metadata:
+          name: kubevirt-hyperconverged
+      - apiVersion: operators.coreos.com/v1
+        kind: OperatorGroup
+        metadata:
+          name: kubevirt-hyperconverged-group
+          namespace: kubevirt-hyperconverged
+
+- name: Subscribe to the HyperConverged operator (pinned CSV, manual approval)
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: kubevirt-hyperconverged
+        namespace: kubevirt-hyperconverged
+      spec:
+        source: community-operators
+        sourceNamespace: openshift-marketplace
+        name: community-kubevirt-hyperconverged
+        channel: "{{ kubevirt_channel }}"
+        startingCSV: "{{ kubevirt_csv }}"
+        installPlanApproval: Manual
+
+- name: Wait for the install plan of the pinned CSV
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: InstallPlan
+    namespace: kubevirt-hyperconverged
+  register: kubevirt_plans
+  until: >-
+    kubevirt_plans.resources | selectattr('spec.clusterServiceVersionNames', 'contains', kubevirt_csv) | list | length > 0
+  retries: 60
+  delay: 10
+
+- name: Approve exactly that install plan
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    api_version: operators.coreos.com/v1alpha1
+    kind: InstallPlan
+    name: "{{ item.metadata.name }}"
+    namespace: kubevirt-hyperconverged
+    definition:
+      spec:
+        approved: true
+  loop: "{{ kubevirt_plans.resources | selectattr('spec.clusterServiceVersionNames', 'contains', kubevirt_csv) | list }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+
+- name: Wait for the operator
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    name: "{{ kubevirt_csv }}"
+    namespace: kubevirt-hyperconverged
+  register: kubevirt_csv_info
+  until: (kubevirt_csv_info.resources | first | default({})).status.phase | default('') == 'Succeeded'
+  retries: 90
+  delay: 10
+
+- name: Create the HyperConverged instance
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      apiVersion: hco.kubevirt.io/v1beta1
+      kind: HyperConverged
+      metadata:
+        name: kubevirt-hyperconverged
+        namespace: kubevirt-hyperconverged
+      spec: {}
+
+- name: Wait until KubeVirt is available
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    api_version: hco.kubevirt.io/v1beta1
+    kind: HyperConverged
+    name: kubevirt-hyperconverged
+    namespace: kubevirt-hyperconverged
+  register: kubevirt_hco
+  until: >-
+    (kubevirt_hco.resources | first | default({})).status.conditions | default([])
+    | selectattr('type', 'equalto', 'Available') | selectattr('status', 'equalto', 'True') | list | length > 0
+  retries: 90
+  delay: 10
+
+# Virtual machines get their own storage class: RWX block volumes that
+# Longhorn can live-migrate, cloned and snapshotted by the CSI driver
+# (CDI's smart clone). It is the default for VM disks only.
+- name: Create the storage class and snapshot class for virtual machines
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: present
+    definition:
+      - apiVersion: storage.k8s.io/v1
+        kind: StorageClass
+        metadata:
+          name: longhorn-vm
+          annotations:
+            storageclass.kubevirt.io/is-default-virt-class: "true"
+        provisioner: driver.longhorn.io
+        allowVolumeExpansion: true
+        reclaimPolicy: Delete
+        volumeBindingMode: Immediate
+        parameters:
+          numberOfReplicas: "{{ longhorn_replicas | string }}"
+          staleReplicaTimeout: "30"
+          dataEngine: v1
+          migratable: "true"
+      - apiVersion: snapshot.storage.k8s.io/v1
+        kind: VolumeSnapshotClass
+        metadata:
+          name: longhorn-snapshot
+        driver: driver.longhorn.io
+        deletionPolicy: Delete
+        parameters:
+          type: snap
+
+- name: Tell CDI how to use the VM storage class
+  kubernetes.core.k8s:
+    kubeconfig: "{{ okd_kubeconfig }}"
+    state: patched
+    api_version: cdi.kubevirt.io/v1beta1
+    kind: StorageProfile
+    name: longhorn-vm
+    definition:
+      spec:
+        cloneStrategy: csi-clone
+        snapshotClass: longhorn-snapshot
+        claimPropertySets:
+          - accessModes: [ReadWriteMany]
+            volumeMode: Block
+  register: kubevirt_profile
+  # CDI creates the profile shortly after the storage class.
+  until: kubevirt_profile is succeeded
+  retries: 30
+  delay: 10

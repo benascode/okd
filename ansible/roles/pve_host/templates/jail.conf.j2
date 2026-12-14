@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+[DEFAULT]
+backend = systemd
+bantime = 1h
+findtime = 10m
+maxretry = 5
+ignoreip = 127.0.0.1/8 ::1 {{ pve_host_trusted | join(' ') }}
+
+[sshd]
+enabled = true
+
+[proxmox]
+enabled = true
+port = 8006
+filter = proxmox

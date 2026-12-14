@@ -1,0 +1,43 @@
+# {{ ansible_managed }}
+# DNS for {{ cluster_domain }} and DHCP for the cluster network: only the
+# known nodes get an address (static range), with the helper as gateway
+# and resolver and the MTU of the VXLAN.
+listen-address=127.0.0.1,{{ helper_address }}
+bind-interfaces
+domain-needed
+bogus-priv
+no-resolv
+{% for server in upstream_dns %}
+server={{ server }}
+{% endfor %}
+local=/{{ cluster_domain }}/
+
+# Cluster names (OKD user-provisioned infrastructure).
+address=/api.{{ cluster_domain }}/{{ helper_address }}
+address=/api-int.{{ cluster_domain }}/{{ helper_address }}
+address=/apps.{{ cluster_domain }}/{{ helper_address }}
+host-record=okd-helper.{{ cluster_domain }},{{ helper_address }}
+# Login provider: through the helper (HAProxy passes TLS by SNI).
+address=/{{ authentik_host }}/{{ helper_address }}
+host-record=okd-auth.{{ cluster_domain }},{{ authentik_address }}
+ptr-record={{ helper_address.split('.') | reverse | join('.') }}.in-addr.arpa,api.{{ cluster_domain }}
+ptr-record={{ helper_address.split('.') | reverse | join('.') }}.in-addr.arpa,api-int.{{ cluster_domain }}
+{% for node in cluster_nodes %}
+host-record={{ node.name }}.{{ cluster_domain }},{{ node.ip }}
+{% endfor %}
+
+# DHCP: reservations only.
+domain={{ cluster_domain }}
+dhcp-range={{ okd_network_address }},static,{{ okd_netmask }},12h
+dhcp-option=option:router,{{ helper_address }}
+dhcp-option=option:dns-server,{{ helper_address }}
+dhcp-option=option:mtu,{{ node_mtu }}
+dhcp-authoritative
+{% for node in cluster_nodes %}
+dhcp-host={{ node.mac }},{{ node.ip }},{{ node.name }},infinite
+{% endfor %}
+
+# Network boot: the iPXE firmware of the VMs loads a script per MAC
+# address from the helper; other clients get nothing.
+dhcp-match=set:ipxe,175
+dhcp-boot=tag:ipxe,http://{{ helper_address }}:{{ web_port }}/pxe/boot.ipxe

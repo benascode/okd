@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+# Root only with keys (the cluster nodes use root SSH among each other).
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+X11Forwarding no
+AllowAgentForwarding no
+MaxAuthTries 3
+LoginGraceTime 30
+ClientAliveInterval 300

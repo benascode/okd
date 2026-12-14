@@ -1,0 +1,2 @@
+# Runtime tooling for the deploy jobs (Ansible controller on the runner).
+ansible-core==2.22.1

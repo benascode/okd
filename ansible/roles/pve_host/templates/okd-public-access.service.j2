@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+[Unit]
+Description=OKD public access (forwarding to the helper)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/okd-public-access.nft
+ExecStop=/usr/sbin/nft delete table ip okd_public
+
+[Install]
+WantedBy=multi-user.target
