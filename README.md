@@ -12,12 +12,14 @@
 
 <p align="center">
   <a href="https://okd.io/"><img src="https://img.shields.io/badge/OKD-5.0.0--okd--scos.10-EE0000?logo=redhatopenshift&logoColor=white" alt="OKD 5.0.0-okd-scos.10"></a>
-  <a href="https://www.proxmox.com/en/products/proxmox-virtual-environment/overview"><img src="https://img.shields.io/badge/proxmox%20VE-9.3+-E57000?logo=proxmox&logoColor=white" alt="Proxmox VE 9.3+"></a>
+  <a href="https://www.proxmox.com/en/products/proxmox-virtual-environment/overview"><img src="https://img.shields.io/badge/proxmox%20VE-9.3%2B-E57000?logo=proxmox&logoColor=white" alt="Proxmox VE 9.3+"></a>
   <a href="https://www.wireguard.com/"><img src="https://img.shields.io/badge/wireguard-SDN%20fabric-88171A?logo=wireguard&logoColor=white" alt="WireGuard SDN fabric"></a>
   <a href="https://www.debian.org/"><img src="https://img.shields.io/badge/debian-13-A81D33?logo=debian&logoColor=white" alt="Debian 13"></a>
   <a href="https://goauthentik.io/"><img src="https://img.shields.io/badge/authentik-2026.11.0-FD4B2D?logo=authentik&logoColor=white" alt="Authentik 2026.11.0"></a>
   <a href="https://longhorn.io/"><img src="https://img.shields.io/badge/longhorn-1.13.0-5F224B?logo=rancher&logoColor=white" alt="Longhorn 1.13.0"></a>
   <a href="https://kubevirt.io/"><img src="https://img.shields.io/badge/kubevirt-HCO%201.18.1-00AAB5?logo=kubernetes&logoColor=white" alt="KubeVirt HCO 1.18.1"></a>
+  <a href="https://cert-manager.io/"><img src="https://img.shields.io/badge/cert--manager-v1.21.3-326CE5?logo=kubernetes&logoColor=white" alt="cert-manager v1.21.3"></a>
+  <a href="https://letsencrypt.org/"><img src="https://img.shields.io/badge/let%27s%20encrypt-DNS--01-003A70?logo=letsencrypt&logoColor=white" alt="Let's Encrypt DNS-01"></a>
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/postgresql-19%20%7C%2018.7-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL 19 (state) and 18.7 (Authentik)"></a>
   <a href="https://github.com/features/actions"><img src="https://img.shields.io/badge/github%20actions-CI%2FCD-2088FF?logo=githubactions&logoColor=white" alt="GitHub Actions"></a>
   <a href="https://docs.gitlab.com/ci/"><img src="https://img.shields.io/badge/gitlab%20ci-fallback-FC6D26?logo=gitlab&logoColor=white" alt="GitLab CI"></a>
